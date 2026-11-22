@@ -31,14 +31,5 @@ def send_email(to_email, subject, body):
         "textContent": body,
     }
 
-    response = requests.post(
-        BREVO_API_URL,
-        headers=headers,
-        json=data,
-        timeout=15
-    )
-
-    print("Brevo status:", response.status_code)
-    print("Brevo response:", response.text)
-
+    response = requests.post(BREVO_API_URL, headers=headers, json=data, timeout=15)
     response.raise_for_status()
