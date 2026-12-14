@@ -316,3 +316,35 @@ def add_to_order(order_id, product_id):
 
     db.session.commit()
     return redirect(f'/edit_order/{order_id}')
+
+
+@orders_bp.route('/save_order/<int:order_id>', methods=['POST'])
+@require_customer
+def save_order(order_id):
+    customer_id = session['customer_id']
+    order = db.get_or_404(Order, order_id)
+
+    if order.customer_id != customer_id:
+        abort(403)
+
+    if order.status != 'Pending':
+        flash('Only pending orders can be edited.', 'warning')
+        return redirect('/my_orders')
+
+    order_items = OrderItem.query.filter_by(order_id=order_id).all()
+    if not order_items:
+        flash('Order must contain at least one item.', 'warning')
+        return redirect(f'/edit_order/{order_id}')
+
+    products = products_by_id(item.product_id for item in order_items)
+    for item in order_items:
+        product = products.get(item.product_id)
+        if not product or not product.is_active:
+            flash('A product in your order is no longer available.', 'warning')
+            return redirect(f'/edit_order/{order_id}')
+        if item.quantity > product.stock:
+            flash(f'Only {product.stock} units of {product.name} are available in stock.', 'warning')
+            return redirect(f'/edit_order/{order_id}')
+
+    flash('Order changes saved.', 'success')
+    return redirect('/my_orders')

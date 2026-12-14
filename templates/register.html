@@ -31,9 +31,11 @@
 
                         {% with messages = get_flashed_messages() %}
                         {% if messages %}
+                        {% for message in messages %}
                         <div class="alert alert-warning">
-                            {{ messages[-1] }}
+                            {{ message }}
                         </div>
+                        {% endfor %}
                         {% endif %}
                         {% endwith %}
 
@@ -57,7 +59,7 @@
                             <div class="text-center mb-4">
                                 <h2 class="fw-bold">Verify OTP</h2>
                                 <p class="text-muted">
-                                    Enter the OTP sent to your email.
+                                    Enter the 6-digit OTP sent to{% if otp_email %} <strong>{{ otp_email }}</strong>{% else %} your email{% endif %}. Valid for 5 minutes.
                                 </p>
                             </div>
 

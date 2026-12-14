@@ -57,20 +57,28 @@
 
                             <div class="mb-3">
 
-                                <label class="form-label">
+                                <label for="loginEmail" class="form-label">
                                     Email Address
                                 </label>
 
-                                <input type="email" name="email" class="form-control" value="{{ email or '' }}" required>
+                                <input type="email" id="loginEmail" name="email" class="form-control" value="{{ email or '' }}" required>
 
                             </div>
 
-                            <div class="input-group">
-                                <input type="password" id="loginPassword" name="password" class="form-control" required>
+                            <div class="mb-3">
 
-                                <button class="btn btn-outline-secondary" type="button" id="toggleLoginPassword">
-                                    <i class="bi bi-eye"></i>
-                                </button>
+                                <label for="loginPassword" class="form-label">
+                                    Password
+                                </label>
+
+                                <div class="input-group">
+                                    <input type="password" id="loginPassword" name="password" class="form-control" required>
+
+                                    <button class="btn btn-outline-secondary" type="button" id="toggleLoginPassword" aria-label="Toggle password visibility">
+                                        <i class="bi bi-eye"></i>
+                                    </button>
+                                </div>
+
                             </div>
 
                             <button type="submit" class="btn btn-success w-100 mt-3">

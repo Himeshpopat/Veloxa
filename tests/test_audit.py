@@ -724,3 +724,95 @@ class TestDeepAuditRegressions:
             }
             missing = expected - idx_names
             assert not missing, f"Missing DB indexes: {missing}"
+
+
+class TestUsabilityFixes:
+    def test_login_page_has_accessible_password_label(self, client):
+        r = client.get("/login")
+        assert r.status_code == 200
+        assert b'for="loginEmail"' in r.data
+        assert b'for="loginPassword"' in r.data
+        assert b'aria-label="Toggle password visibility"' in r.data
+
+    def test_register_displays_all_flashed_messages_and_otp_email_expiry(self, client):
+        with client.session_transaction() as sess:
+            sess["_flashes"] = [("message", "First warning"), ("message", "Second warning")]
+        r = client.get("/register")
+        assert b"First warning" in r.data
+        assert b"Second warning" in r.data
+
+        csrf = extract_csrf(r.data)
+        with patch("routes.auth.send_email"):
+            r = client.post(
+                "/register",
+                data={
+                    "csrf_token": csrf,
+                    "name": "OTP User",
+                    "shop_name": "OTP Shop",
+                    "mobile": "9876543210",
+                    "city": "Pune",
+                    "address": "10 Main Rd",
+                    "email": "otpuser@example.com",
+                    "password": "StrongPassword123",
+                },
+            )
+        assert r.status_code == 200
+        assert b"otpuser@example.com" in r.data
+        assert b"Valid for 5 minutes" in r.data
+
+    def test_products_disables_out_of_stock_and_backend_enforces(self, client, app, seed_users):
+        with app.app_context():
+            p_zero = Product(name="Sold Out Item", mrp=100, price=80, stock=0, is_active=True, image="z.png")
+            p_ok = Product(name="In Stock Item", mrp=100, price=80, stock=5, is_active=True, image="o.png")
+            db.session.add_all([p_zero, p_ok])
+            db.session.commit()
+            zero_id = p_zero.id
+
+        r = client.get("/login")
+        client.post("/login", data={"csrf_token": extract_csrf(r.data), "email": "alice@example.com", "password": "Password123!"})
+
+        r = client.get("/products")
+        assert b"Out of Stock" in r.data
+        assert f'action="/add_to_cart/{zero_id}"'.encode() not in r.data
+        assert b"Add To Cart" in r.data
+
+        # Direct POST to out-of-stock item is still blocked by backend
+        r = client.post(f"/add_to_cart/{zero_id}", data={"csrf_token": extract_csrf(r.data)}, follow_redirects=True)
+        assert b"out of stock" in r.data
+
+    def test_save_order_validates_pending_ownership_and_stock(self, client, app, seed_users):
+        with app.app_context():
+            p = Product(name="EditItem", mrp=100, price=80, stock=3, is_active=True, image="e.png")
+            db.session.add(p)
+            db.session.flush()
+            o1 = Order(customer_id=seed_users["cust1_id"], status="Pending")
+            o2 = Order(customer_id=seed_users["cust2_id"], status="Pending")
+            db.session.add_all([o1, o2])
+            db.session.flush()
+            db.session.add(OrderItem(order_id=o1.id, product_id=p.id, quantity=2))
+            db.session.add(OrderItem(order_id=o2.id, product_id=p.id, quantity=1))
+            db.session.commit()
+            o1_id, o2_id = o1.id, o2.id
+
+        r = client.get("/login")
+        client.post("/login", data={"csrf_token": extract_csrf(r.data), "email": "alice@example.com", "password": "Password123!"})
+
+        r = client.get(f"/edit_order/{o1_id}")
+        assert b'action="/save_order/' in r.data
+        csrf = extract_csrf(r.data)
+
+        # Valid save redirects to /my_orders with confirmation
+        r = client.post(f"/save_order/{o1_id}", data={"csrf_token": csrf}, follow_redirects=True)
+        assert r.status_code == 200
+        assert b"Order changes saved." in r.data
+
+        # IDOR: cannot save another customer's order
+        assert client.post(f"/save_order/{o2_id}", data={"csrf_token": csrf}).status_code == 403
+
+    def test_desktop_navbar_includes_customer_logout(self, client, seed_users):
+        r = client.get("/login")
+        client.post("/login", data={"csrf_token": extract_csrf(r.data), "email": "alice@example.com", "password": "Password123!"})
+        r = client.get("/dashboard")
+        assert r.status_code == 200
+        # Both desktop navbar and mobile offcanvas have /logout forms
+        assert r.data.count(b'action="/logout"') >= 2

@@ -106,7 +106,13 @@ Products
 
                     {% if 'admin_id' not in session %}
 
-                    {% if order_id %}
+                    {% if product.stock <= 0 %}
+
+                    <button type="button" class="btn btn-secondary add-cart-btn" disabled>
+                        Out of Stock
+                    </button>
+
+                    {% elif order_id %}
 
                     <form method="POST" action="/add_to_order/{{ order_id }}/{{ product.id }}">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">

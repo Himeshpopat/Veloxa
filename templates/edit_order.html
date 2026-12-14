@@ -101,11 +101,12 @@ Edit Order
 
         </div>
 
-        <a href="/my_orders" class="btn btn-success place-order-btn">
-
-            Save Changes
-
-        </a>
+        <form method="POST" action="/save_order/{{ order.id }}" class="d-inline">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="btn btn-success place-order-btn">
+                Save Changes
+            </button>
+        </form>
 
     </div>
 

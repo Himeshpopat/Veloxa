@@ -157,7 +157,7 @@ def register():
             'password': generate_password_hash(password)
         }
 
-        return render_template('register.html', show_otp=True, form_data={})
+        return render_template('register.html', show_otp=True, form_data={}, otp_email=email)
 
     return render_template('register.html', show_otp=False, form_data={})
 
@@ -172,7 +172,8 @@ def verify_otp():
 
     if not re.match(r'^\d{6}$', entered_otp):
         flash('Invalid OTP format.')
-        return render_template('register.html', show_otp=True, form_data={})
+        otp_email = session.get('registration_data', {}).get('email', '')
+        return render_template('register.html', show_otp=True, form_data={}, otp_email=otp_email)
 
     otp_time = datetime.fromisoformat(session['otp_time'])
 
@@ -225,7 +226,8 @@ def verify_otp():
 
     session['otp_attempts'] = attempts
     flash('Invalid OTP')
-    return render_template('register.html', show_otp=True, form_data={})
+    otp_email = session.get('registration_data', {}).get('email', '')
+    return render_template('register.html', show_otp=True, form_data={}, otp_email=otp_email)
 
 
 @auth_bp.route('/resend_otp', methods=['POST'])
@@ -255,14 +257,14 @@ def resend_otp():
     except Exception as e:
         logger.exception("Failed to resend OTP email: %s", e)
         flash("Unable to resend OTP. Please try again later.")
-        return render_template("register.html", show_otp=True, form_data={})
+        return render_template("register.html", show_otp=True, form_data={}, otp_email=email)
 
     session['otp_hash'] = _hash_otp(otp)
     session['otp_time'] = datetime.now(IST).isoformat()
     session['otp_attempts'] = 0
 
     flash("New OTP sent successfully.")
-    return render_template("register.html", show_otp=True, form_data={})
+    return render_template("register.html", show_otp=True, form_data={}, otp_email=email)
 
 
 @auth_bp.route('/logout', methods=['POST'])

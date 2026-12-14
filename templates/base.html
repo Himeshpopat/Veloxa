@@ -75,6 +75,13 @@
                         <i class="bi bi-card-checklist me-2"></i>My Orders
                     </a>
 
+                    <form method="POST" action="/logout" class="d-inline">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <button type="submit" class="btn btn-danger">
+                            <i class="bi bi-box-arrow-right me-2"></i>Logout
+                        </button>
+                    </form>
+
                     {% endif %}
 
                 </div>
