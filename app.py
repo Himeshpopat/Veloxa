@@ -1,12 +1,13 @@
 from flask import Flask, render_template, request, redirect, flash
 from flask_wtf.csrf import CSRFError
+from werkzeug.middleware.proxy_fix import ProxyFix
 from datetime import timedelta
 from urllib.parse import urlparse
 from dotenv import load_dotenv
 import os
 import logging
 
-from models import db
+from models import db, ensure_indexes_and_constraints
 from routes.extensions import csrf, limiter
 
 load_dotenv()
@@ -20,6 +21,10 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
+
+proxy_x_for = int(os.getenv("PROXY_FIX_X_FOR", "0") or 0)
+if proxy_x_for > 0:
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=proxy_x_for, x_proto=1, x_host=1)
 
 app.secret_key = os.getenv("SECRET_KEY")
 if not app.secret_key:
@@ -45,6 +50,11 @@ if database_url:
 
 app.config["SQLALCHEMY_DATABASE_URI"] = database_url or "sqlite:///database.db"
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+if not app.config["SQLALCHEMY_DATABASE_URI"].startswith("sqlite"):
+    app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {
+        "pool_pre_ping": True,
+        "pool_recycle": 300,
+    }
 
 # Initialize extensions
 db.init_app(app)
@@ -111,6 +121,7 @@ def home():
 
 with app.app_context():
     db.create_all()
+    ensure_indexes_and_constraints()
 
 
 if __name__ == '__main__':

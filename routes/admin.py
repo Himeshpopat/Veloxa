@@ -2,7 +2,16 @@ from flask import Blueprint, render_template, request, redirect, flash, send_fil
 import cloudinary.uploader
 import cloudinary.api
 from models import db, Product, Order, OrderItem
-from routes.helpers import require_admin, allowed_file, safe_positive_float, safe_positive_int, UPLOAD_FOLDER, logger, products_by_id
+from routes.helpers import (
+    require_admin,
+    allowed_file,
+    is_valid_image_stream,
+    safe_positive_float,
+    safe_positive_int,
+    UPLOAD_FOLDER,
+    logger,
+    products_by_id,
+)
 from utils.invoice_generator import generate_invoice
 
 ORDERS_PER_PAGE = 20
@@ -48,12 +57,16 @@ def add_product():
             flash('Product name is required.')
             return render_template('add_product.html', form_data=form_data)
 
+        if len(name) > 100:
+            flash('Product name must be 100 characters or fewer.')
+            return render_template('add_product.html', form_data=form_data)
+
         image = request.files.get('image')
         if not image or image.filename == '':
             flash('Please select an image.')
             return render_template('add_product.html', form_data=form_data)
 
-        if not allowed_file(image.filename):
+        if not allowed_file(image.filename) or not is_valid_image_stream(image):
             flash('Invalid file type. Allowed: png, jpg, jpeg, gif, webp.')
             return render_template('add_product.html', form_data=form_data)
 
@@ -93,7 +106,7 @@ def add_product():
 @admin_bp.route('/edit_product/<int:product_id>', methods=['GET', 'POST'])
 @require_admin
 def edit_product(product_id):
-    product = Product.query.get_or_404(product_id)
+    product = db.get_or_404(Product, product_id)
 
     if request.method == 'POST':
         name = request.form.get('name', '').strip()
@@ -111,13 +124,17 @@ def edit_product(product_id):
             flash('Product name is required.')
             return render_template('add_product.html', product=product, form_data=form_data)
 
+        if len(name) > 100:
+            flash('Product name must be 100 characters or fewer.')
+            return render_template('add_product.html', product=product, form_data=form_data)
+
         mrp = safe_positive_float(raw_mrp, 'mrp')
         price = safe_positive_float(raw_price, 'price')
         stock = safe_positive_int(raw_stock, 'stock')
 
         image = request.files.get('image')
         if image and image.filename != '':
-            if not allowed_file(image.filename):
+            if not allowed_file(image.filename) or not is_valid_image_stream(image):
                 flash('Invalid file type. Allowed: png, jpg, jpeg, gif, webp.')
                 return render_template('add_product.html', product=product, form_data=form_data)
 
@@ -147,7 +164,7 @@ def edit_product(product_id):
 @admin_bp.route('/delete_product/<int:product_id>', methods=['POST'])
 @require_admin
 def delete_product(product_id):
-    product = Product.query.get_or_404(product_id)
+    product = db.get_or_404(Product, product_id)
     product.is_active = False
     db.session.commit()
     logger.info("Admin soft-deleted product id=%s", product_id)
@@ -157,7 +174,7 @@ def delete_product(product_id):
 @admin_bp.route('/restore_product/<int:product_id>', methods=['POST'])
 @require_admin
 def restore_product(product_id):
-    product = Product.query.get_or_404(product_id)
+    product = db.get_or_404(Product, product_id)
     product.is_active = True
     db.session.commit()
     logger.info("Admin restored product id=%s", product_id)
@@ -167,38 +184,67 @@ def restore_product(product_id):
 @admin_bp.route('/confirm_order/<int:order_id>', methods=['POST'])
 @require_admin
 def confirm_order(order_id):
-    order = Order.query.get_or_404(order_id)
+    order = db.get_or_404(Order, order_id)
 
-    if order.status == 'Pending':
-        order_items = OrderItem.query.filter_by(order_id=order.id).all()
-        products = products_by_id(item.product_id for item in order_items)
+    if order.status != 'Pending':
+        return redirect('/admin_orders')
 
-        for item in order_items:
-            product = products.get(item.product_id)
-            if not product or product.stock < item.quantity:
-                flash(f'Insufficient stock for {product.name if product else "a product"}.')
-                return redirect('/admin_orders')
+    order_items = OrderItem.query.filter_by(order_id=order.id).all()
+    if not order_items:
+        flash('Cannot confirm an empty order.')
+        return redirect('/admin_orders')
 
-        for item in order_items:
-            product = products[item.product_id]
-            product.stock -= item.quantity
+    # Atomically claim the Pending -> Confirmed transition
+    claimed = db.session.query(Order).filter(
+        Order.id == order_id,
+        Order.status == 'Pending',
+    ).update({'status': 'Confirmed'}, synchronize_session=False)
+    if not claimed:
+        db.session.rollback()
+        return redirect('/admin_orders')
 
-        order.status = 'Confirmed'
-        db.session.commit()
-        logger.info("Admin confirmed order %s", order_id)
+    # Aggregate quantities per product_id in deterministic order to avoid deadlocks
+    qty_by_product = {}
+    for item in order_items:
+        qty_by_product[item.product_id] = qty_by_product.get(item.product_id, 0) + (item.quantity or 0)
 
+    products = products_by_id(qty_by_product.keys())
+    for product_id in sorted(qty_by_product):
+        qty = qty_by_product[product_id]
+        product = products.get(product_id)
+        if not product or qty <= 0:
+            db.session.rollback()
+            flash(f'Insufficient stock for {product.name if product else "a product"}.')
+            return redirect('/admin_orders')
+
+        updated = db.session.query(Product).filter(
+            Product.id == product_id,
+            Product.stock >= qty,
+        ).update({Product.stock: Product.stock - qty}, synchronize_session=False)
+        if not updated:
+            db.session.rollback()
+            flash(f'Insufficient stock for {product.name}.')
+            return redirect('/admin_orders')
+
+    db.session.commit()
+    logger.info("Admin confirmed order %s", order_id)
     return redirect('/admin_orders')
 
 
 @admin_bp.route('/cancel_order/<int:order_id>', methods=['POST'])
 @require_admin
 def cancel_order(order_id):
-    order = Order.query.get_or_404(order_id)
+    db.get_or_404(Order, order_id)
 
-    if order.status == 'Pending':
-        order.status = 'Cancelled'
+    updated = db.session.query(Order).filter(
+        Order.id == order_id,
+        Order.status == 'Pending',
+    ).update({'status': 'Cancelled'}, synchronize_session=False)
+    if updated:
         db.session.commit()
         logger.info("Admin cancelled order %s", order_id)
+    else:
+        db.session.rollback()
 
     return redirect('/admin_orders')
 
@@ -206,12 +252,17 @@ def cancel_order(order_id):
 @admin_bp.route('/deliver_order/<int:order_id>', methods=['POST'])
 @require_admin
 def deliver_order(order_id):
-    order = Order.query.get_or_404(order_id)
+    db.get_or_404(Order, order_id)
 
-    if order.status == 'Confirmed':
-        order.status = 'Delivered'
+    updated = db.session.query(Order).filter(
+        Order.id == order_id,
+        Order.status == 'Confirmed',
+    ).update({'status': 'Delivered'}, synchronize_session=False)
+    if updated:
         db.session.commit()
         logger.info("Admin marked order %s as delivered", order_id)
+    else:
+        db.session.rollback()
 
     return redirect('/admin_orders')
 
@@ -219,7 +270,7 @@ def deliver_order(order_id):
 @admin_bp.route("/admin/download_invoice/<int:order_id>")
 @require_admin
 def admin_download_invoice(order_id):
-    order = Order.query.get_or_404(order_id)
+    order = db.get_or_404(Order, order_id)
 
     pdf = generate_invoice(order)
 

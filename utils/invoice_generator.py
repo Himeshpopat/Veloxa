@@ -2,7 +2,7 @@ from io import BytesIO
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import mm
 from reportlab.pdfgen import canvas
-from models import Customer, Product, OrderItem
+from models import db, Customer, Product, OrderItem
 from routes.helpers import products_by_id
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -198,7 +198,7 @@ def draw_customer_box(c, customer, y_top):
     # Shop Name
     y -= 6 * mm
     c.setFont("Helvetica-Bold", 11)
-    c.drawString(x, y, f"M/s. {shop_name}")
+    c.drawString(x, y, truncate_text(f"M/s. {shop_name}", 75))
 
     
     # Address
@@ -215,13 +215,13 @@ def draw_customer_box(c, customer, y_top):
                 .replace(" ,", ",")
                 .strip()
         )
-        c.drawString(x, y, f"Address: {clean_address}")
+        c.drawString(x, y, truncate_text(f"Address: {clean_address}", 90))
 
     # City
     if city:
         y -= 4.8 * mm
         c.setFont("Helvetica", 9)
-        c.drawString(x, y, f"City: {city}")
+        c.drawString(x, y, truncate_text(f"City: {city}", 75))
 
     return box_bottom - 6 * mm
 
@@ -386,9 +386,10 @@ def draw_footer(c):
 # =========================================================
 def generate_invoice(order):
 
-    customer = Customer.query.get(order.customer_id)
+    customer = db.session.get(Customer, order.customer_id)
     items = OrderItem.query.filter_by(order_id=order.id).all()
     products = products_by_id(item.product_id for item in items)
+    valid_items = [(item, products[item.product_id]) for item in items if products.get(item.product_id)]
 
     buffer = BytesIO()
     c = canvas.Canvas(buffer, pagesize=A4)
@@ -412,11 +413,7 @@ def generate_invoice(order):
     grand_total = 0
     sr = 1
 
-    for index, item in enumerate(items):
-        product = products.get(item.product_id)
-        if not product:
-            continue
-
+    for index, (item, product) in enumerate(valid_items):
         qty = item.quantity
         rate = product.price
         amount = qty * rate
@@ -425,7 +422,7 @@ def generate_invoice(order):
         # Compute dynamic row height
         row_height = get_row_height(c, product.name)
 
-        is_last_item = index == len(items) - 1
+        is_last_item = index == len(valid_items) - 1
         # Reserve extra space on the row that will be followed by the
         # summary box + footer so they aren't pushed onto a page break mid-row.
         needed = row_height + (SUMMARY_FOOTER_RESERVE if is_last_item else 0)

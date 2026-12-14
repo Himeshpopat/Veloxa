@@ -44,9 +44,9 @@ def login():
         email = request.form.get('email', '').strip().lower()
         password = request.form.get('password', '')
 
-        if not email or not password:
-            flash('Email and password are required.')
-            return render_template('login.html', email=email)
+        if not email or not password or len(email) > 100 or len(password) > 128:
+            flash('Email and password are required.' if not email or not password else 'Invalid Email or Password')
+            return render_template('login.html', email=email[:100])
 
         customer = Customer.query.filter(func.lower(Customer.email) == email).first()
 
@@ -91,6 +91,10 @@ def register():
             flash('All fields are required.')
             return render_template('register.html', show_otp=False, form_data=form_data)
 
+        if len(name) > 100 or len(shop_name) > 150 or len(city) > 100 or len(raw_email) > 100 or len(address) > 1000:
+            flash('One or more fields exceed the maximum allowed length.')
+            return render_template('register.html', show_otp=False, form_data=form_data)
+
         try:
             email = validate_email(
                 raw_email,
@@ -100,8 +104,12 @@ def register():
             flash('Invalid email format.')
             return render_template('register.html', show_otp=False, form_data=form_data)
 
-        if len(password) < 8:
-            flash('Password must be at least 8 characters.')
+        if len(email) > 100:
+            flash('Email address is too long.')
+            return render_template('register.html', show_otp=False, form_data=form_data)
+
+        if len(password) < 8 or len(password) > 128:
+            flash('Password must be between 8 and 128 characters.')
             return render_template('register.html', show_otp=False, form_data=form_data)
 
         if not re.match(r'^\d{7,15}$', mobile):
@@ -270,9 +278,9 @@ def admin_login():
         username = request.form.get('username', '').strip()
         password = request.form.get('password', '')
 
-        if not username or not password:
-            flash('Username and password are required.')
-            return render_template('admin_login.html', username=username)
+        if not username or not password or len(username) > 100 or len(password) > 128:
+            flash('Username and password are required.' if not username or not password else 'Invalid Username or Password')
+            return render_template('admin_login.html', username=username[:100])
 
         admin = Admin.query.filter_by(username=username).first()
 

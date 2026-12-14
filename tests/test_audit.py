@@ -262,7 +262,7 @@ class TestSecurityAndAuthorizationAudit:
                     "mrp": bad_val,
                     "price": "100",
                     "stock": "10",
-                    "image": (io.BytesIO(b"fakeimg"), "test.png"),
+                    "image": (io.BytesIO(b"\x89PNG\r\n\x1a\n" + b"0" * 16), "test.png"),
                 },
                 content_type="multipart/form-data",
             )
@@ -348,7 +348,7 @@ class TestFunctionalWorkflowsAndEdgeCases:
                     "mrp": "2500",
                     "price": "2200",
                     "stock": "5",
-                    "image": (io.BytesIO(b"pngbytes"), "sugar.png"),
+                    "image": (io.BytesIO(b"\x89PNG\r\n\x1a\n" + b"0" * 16), "sugar.png"),
                 },
                 content_type="multipart/form-data",
                 follow_redirects=True,
@@ -395,7 +395,7 @@ class TestFunctionalWorkflowsAndEdgeCases:
         r = client.post(f"/increase_order_quantity/{item_id}", data={"csrf_token": csrf}, follow_redirects=True)
         assert r.status_code == 200
         with app.app_context():
-            assert OrderItem.query.get(item_id).quantity == 2
+            assert db.session.get(OrderItem, item_id).quantity == 2
 
         client.post("/logout", data={"csrf_token": extract_csrf(r.data)})
 
@@ -410,8 +410,8 @@ class TestFunctionalWorkflowsAndEdgeCases:
         assert r.status_code == 200
 
         with app.app_context():
-            assert Order.query.get(order_id).status == "Confirmed"
-            assert Product.query.get(prod_id).stock == 3
+            assert db.session.get(Order, order_id).status == "Confirmed"
+            assert db.session.get(Product, prod_id).stock == 3
 
         # Admin download invoice
         r = client.get(f"/admin/download_invoice/{order_id}")
@@ -424,7 +424,7 @@ class TestFunctionalWorkflowsAndEdgeCases:
         csrf = extract_csrf(r.data)
         client.post(f"/deliver_order/{order_id}", data={"csrf_token": csrf}, follow_redirects=True)
         with app.app_context():
-            assert Order.query.get(order_id).status == "Delivered"
+            assert db.session.get(Order, order_id).status == "Delivered"
 
     def test_profile_preserves_inputs_on_invalid_mobile(self, client, seed_users):
         r = client.get("/login")
@@ -491,3 +491,236 @@ class TestFunctionalWorkflowsAndEdgeCases:
             )
             statuses.append(resp.status_code)
         assert 429 in statuses, f"Rate limiter did not trigger 429: {statuses}"
+
+
+class TestDeepAuditRegressions:
+    def test_order_edit_decrease_remove_and_add_to_order_work_end_to_end(self, client, app, seed_users):
+        """Regression for NameError/UnboundLocalError 500s in decrease_order_quantity, remove_order_item, add_to_order."""
+        with app.app_context():
+            p1 = Product(name="Item A", mrp=100, price=80, stock=10, is_active=True, image="a.png")
+            p2 = Product(name="Item B", mrp=100, price=90, stock=10, is_active=True, image="b.png")
+            p3 = Product(name="Item C", mrp=100, price=95, stock=10, is_active=True, image="c.png")
+            db.session.add_all([p1, p2, p3])
+            db.session.flush()
+            o = Order(customer_id=seed_users["cust1_id"], status="Pending")
+            db.session.add(o)
+            db.session.flush()
+            oi1 = OrderItem(order_id=o.id, product_id=p1.id, quantity=2)
+            oi2 = OrderItem(order_id=o.id, product_id=p2.id, quantity=1)
+            db.session.add_all([oi1, oi2])
+            db.session.commit()
+            oid, oi1_id, oi2_id, p3_id = o.id, oi1.id, oi2.id, p3.id
+
+        r = client.get("/login")
+        csrf = extract_csrf(r.data)
+        client.post("/login", data={"csrf_token": csrf, "email": "alice@example.com", "password": "Password123!"})
+
+        r = client.get(f"/edit_order/{oid}")
+        csrf = extract_csrf(r.data)
+
+        # Decrease quantity 2 -> 1
+        r = client.post(f"/decrease_order_quantity/{oi1_id}", data={"csrf_token": csrf}, follow_redirects=True)
+        assert r.status_code == 200
+        with app.app_context():
+            assert db.session.get(OrderItem, oi1_id).quantity == 1
+
+        # Add third product to pending order
+        r = client.post(f"/add_to_order/{oid}/{p3_id}", data={"csrf_token": csrf}, follow_redirects=True)
+        assert r.status_code == 200
+        with app.app_context():
+            assert OrderItem.query.filter_by(order_id=oid, product_id=p3_id).first() is not None
+
+        # Remove item oi2
+        r = client.post(f"/remove_order_item/{oi2_id}", data={"csrf_token": csrf}, follow_redirects=True)
+        assert r.status_code == 200
+        with app.app_context():
+            assert db.session.get(OrderItem, oi2_id) is None
+
+    def test_concurrent_confirm_order_never_oversells_stock(self, app, seed_users):
+        """Atomic conditional updates must prevent overselling or double confirmation."""
+        import threading
+
+        with app.app_context():
+            p = Product(name="Limited", mrp=100, price=90, stock=5, is_active=True, image="l.png")
+            db.session.add(p)
+            db.session.flush()
+            o1 = Order(customer_id=seed_users["cust1_id"], status="Pending")
+            o2 = Order(customer_id=seed_users["cust2_id"], status="Pending")
+            db.session.add_all([o1, o2])
+            db.session.flush()
+            db.session.add_all([
+                OrderItem(order_id=o1.id, product_id=p.id, quantity=4),
+                OrderItem(order_id=o2.id, product_id=p.id, quantity=4),
+            ])
+            db.session.commit()
+            pid, o1_id, o2_id = p.id, o1.id, o2.id
+
+        app.config["WTF_CSRF_ENABLED"] = False
+        try:
+            barrier = threading.Barrier(2)
+
+            def confirm(oid):
+                c = app.test_client()
+                with c.session_transaction() as sess:
+                    sess["admin_id"] = seed_users["admin_id"]
+                barrier.wait()
+                c.post(f"/confirm_order/{oid}")
+
+            t1 = threading.Thread(target=confirm, args=(o1_id,))
+            t2 = threading.Thread(target=confirm, args=(o2_id,))
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+
+            with app.app_context():
+                prod = db.session.get(Product, pid)
+                s1 = db.session.get(Order, o1_id).status
+                s2 = db.session.get(Order, o2_id).status
+                assert prod.stock >= 0, f"Oversold stock: {prod.stock}"
+                assert {s1, s2} == {"Confirmed", "Pending"}, f"Unexpected statuses: {s1}, {s2}"
+                assert prod.stock == 1
+        finally:
+            app.config["WTF_CSRF_ENABLED"] = True
+
+    def test_cannot_confirm_empty_order(self, client, app, seed_users):
+        with app.app_context():
+            o = Order(customer_id=seed_users["cust1_id"], status="Pending")
+            db.session.add(o)
+            db.session.commit()
+            oid = o.id
+
+        r = client.get("/admin_login")
+        client.post("/admin_login", data={"csrf_token": extract_csrf(r.data), "username": "admin", "password": "AdminPass123!"})
+        r = client.get("/admin_orders")
+        r = client.post(f"/confirm_order/{oid}", data={"csrf_token": extract_csrf(r.data)}, follow_redirects=True)
+        assert b"Cannot confirm an empty order" in r.data
+        with app.app_context():
+            assert db.session.get(Order, oid).status == "Pending"
+
+    def test_fake_image_magic_bytes_rejected(self, client, seed_users):
+        r = client.get("/admin_login")
+        client.post("/admin_login", data={"csrf_token": extract_csrf(r.data), "username": "admin", "password": "AdminPass123!"})
+        r = client.get("/add_product")
+        csrf = extract_csrf(r.data)
+        with patch("cloudinary.uploader.upload") as mock_up:
+            r = client.post(
+                "/add_product",
+                data={
+                    "csrf_token": csrf,
+                    "name": "Fake PNG",
+                    "mrp": "100",
+                    "price": "90",
+                    "stock": "5",
+                    "image": (io.BytesIO(b"<script>alert(1)</script>"), "evil.png"),
+                },
+                content_type="multipart/form-data",
+            )
+            assert b"Invalid file type" in r.data
+            assert not mock_up.called
+
+    def test_like_wildcards_escaped_in_product_search(self, client, app, seed_users):
+        with app.app_context():
+            db.session.add_all([
+                Product(name="100% Pure Ghee", mrp=500, price=450, stock=5, is_active=True, image="g.png"),
+                Product(name="Plain Rice", mrp=200, price=180, stock=5, is_active=True, image="r.png"),
+            ])
+            db.session.commit()
+
+        r = client.get("/login")
+        client.post("/login", data={"csrf_token": extract_csrf(r.data), "email": "alice@example.com", "password": "Password123!"})
+
+        r = client.get("/products?search=%25")
+        assert b"100% Pure Ghee" in r.data
+        assert b"Plain Rice" not in r.data
+
+    def test_stale_session_for_deleted_customer_redirects_cleanly(self, client, app, seed_users):
+        r = client.get("/login")
+        client.post("/login", data={"csrf_token": extract_csrf(r.data), "email": "alice@example.com", "password": "Password123!"})
+        with app.app_context():
+            c = db.session.get(Customer, seed_users["cust1_id"])
+            db.session.delete(c)
+            db.session.commit()
+
+        r = client.get("/dashboard", follow_redirects=False)
+        assert r.status_code == 302 and "/login" in r.location
+
+    def test_order_details_handles_deleted_customer_safely(self, client, app, seed_users):
+        with app.app_context():
+            p = Product(name="SafeProd", mrp=100, price=80, stock=5, is_active=True, image="s.png")
+            db.session.add(p)
+            db.session.flush()
+            o = Order(customer_id=999999, status="Confirmed")
+            db.session.add(o)
+            db.session.flush()
+            db.session.add(OrderItem(order_id=o.id, product_id=p.id, quantity=1))
+            db.session.commit()
+            oid = o.id
+
+        r = client.get("/admin_login")
+        client.post("/admin_login", data={"csrf_token": extract_csrf(r.data), "username": "admin", "password": "AdminPass123!"})
+        r = client.get(f"/order_details/{oid}")
+        assert r.status_code == 200
+        assert b"Deleted Customer" in r.data
+
+    def test_dashboard_query_count_and_latency_budget(self, client, app, seed_users):
+        """Dashboard must execute <= 3 SQL queries (user lookup, aggregated order stats, cart count)."""
+        from sqlalchemy import event
+        import time
+
+        r = client.get("/login")
+        client.post("/login", data={"csrf_token": extract_csrf(r.data), "email": "alice@example.com", "password": "Password123!"})
+
+        queries = []
+        with app.app_context():
+            def on_query(conn, cursor, statement, *args):
+                queries.append(statement)
+
+            event.listen(db.engine, "before_cursor_execute", on_query)
+            t0 = time.perf_counter()
+            r = client.get("/dashboard")
+            elapsed_ms = (time.perf_counter() - t0) * 1000
+            event.remove(db.engine, "before_cursor_execute", on_query)
+
+        assert r.status_code == 200
+        assert len(queries) <= 3, f"Expected <=3 queries on /dashboard, got {len(queries)}: {queries}"
+        assert elapsed_ms < 500, f"Dashboard too slow: {elapsed_ms:.1f}ms"
+
+    def test_oversized_fields_rejected_before_db(self, client):
+        r = client.get("/register")
+        csrf = extract_csrf(r.data)
+        r = client.post(
+            "/register",
+            data={
+                "csrf_token": csrf,
+                "name": "A" * 101,
+                "shop_name": "Shop",
+                "mobile": "9876543210",
+                "city": "City",
+                "address": "Address",
+                "email": "long@example.com",
+                "password": "StrongPassword123",
+            },
+        )
+        assert r.status_code == 200
+        assert b"exceed the maximum allowed length" in r.data
+
+    def test_database_indexes_created(self, app):
+        from sqlalchemy import text
+        with app.app_context():
+            rows = db.session.execute(
+                text("SELECT name FROM sqlite_master WHERE type='index'")
+            ).fetchall()
+            idx_names = {r[0] for r in rows}
+            expected = {
+                "ix_product_is_active",
+                "ix_cart_customer_id",
+                "ix_cart_product_id",
+                "ix_order_customer_id",
+                "ix_order_status",
+                "ix_order_item_order_id",
+                "ix_order_item_product_id",
+                "ix_customer_email_lower",
+            }
+            missing = expected - idx_names
+            assert not missing, f"Missing DB indexes: {missing}"

@@ -2,9 +2,9 @@ import os
 import math
 import logging
 from functools import wraps
-from flask import session, redirect, abort
+from flask import session, redirect, abort, g
 
-from models import Product
+from models import db, Product, Customer, Admin
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +18,36 @@ def allowed_file(filename: str) -> bool:
         '.' in filename
         and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
     )
+
+
+def is_valid_image_stream(file_storage) -> bool:
+    """Verify uploaded file header matches PNG, JPEG, GIF, or WEBP magic bytes."""
+    stream = getattr(file_storage, 'stream', file_storage)
+    try:
+        pos = stream.tell()
+    except Exception:
+        pos = 0
+    header = stream.read(16)
+    try:
+        stream.seek(pos)
+    except Exception:
+        pass
+    if not header or len(header) < 8:
+        return False
+    if header.startswith(b'\x89PNG\r\n\x1a\n'):
+        return True
+    if header.startswith(b'\xff\xd8\xff'):
+        return True
+    if header.startswith((b'GIF87a', b'GIF89a')):
+        return True
+    if len(header) >= 12 and header[:4] == b'RIFF' and header[8:12] == b'WEBP':
+        return True
+    return False
+
+
+def escape_like(term: str) -> str:
+    """Escape SQL LIKE/ILIKE wildcard characters (%, _, \\)."""
+    return term.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
 
 
 def safe_positive_float(value: str, field: str) -> float:
@@ -58,20 +88,32 @@ def products_by_id(product_ids):
 
 
 def require_customer(f):
-    """Route decorator: redirect to /login if no customer is logged in."""
+    """Route decorator: redirect to /login if no valid customer is logged in."""
     @wraps(f)
     def decorated(*args, **kwargs):
-        if 'customer_id' not in session:
+        customer_id = session.get('customer_id')
+        if not customer_id:
             return redirect('/login')
+        customer = db.session.get(Customer, customer_id)
+        if not customer:
+            session.pop('customer_id', None)
+            return redirect('/login')
+        g.current_customer = customer
         return f(*args, **kwargs)
     return decorated
 
 
 def require_admin(f):
-    """Route decorator: redirect to /admin_login if no admin is logged in."""
+    """Route decorator: redirect to /admin_login if no valid admin is logged in."""
     @wraps(f)
     def decorated(*args, **kwargs):
-        if 'admin_id' not in session:
+        admin_id = session.get('admin_id')
+        if not admin_id:
             return redirect('/admin_login')
+        admin = db.session.get(Admin, admin_id)
+        if not admin:
+            session.pop('admin_id', None)
+            return redirect('/admin_login')
+        g.current_admin = admin
         return f(*args, **kwargs)
     return decorated

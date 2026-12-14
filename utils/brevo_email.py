@@ -7,9 +7,14 @@ BREVO_API_URL = "https://api.brevo.com/v3/smtp/email"
 def send_email(to_email, subject, body):
 
     api_key = os.getenv("BREVO_API_KEY")
+    sender_email = os.getenv("MAIL_USERNAME")
 
     if not api_key:
         raise RuntimeError("BREVO_API_KEY is not set.")
+    if not sender_email:
+        raise RuntimeError("MAIL_USERNAME is not set.")
+    if not to_email:
+        raise RuntimeError("Recipient email is not set.")
 
     headers = {
         "accept": "application/json",
@@ -20,7 +25,7 @@ def send_email(to_email, subject, body):
     data = {
         "sender": {
             "name": "Veloxa",
-            "email": os.getenv("MAIL_USERNAME"),
+            "email": sender_email,
         },
         "to": [
             {

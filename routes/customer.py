@@ -1,8 +1,9 @@
-from flask import Blueprint, render_template, request, session, redirect, flash, abort, send_file
+from flask import Blueprint, render_template, request, session, redirect, flash, abort, send_file, g
+from sqlalchemy import func, case
 import re
 
 from models import db, Customer, Product, Cart, Order
-from routes.helpers import require_customer, products_by_id
+from routes.helpers import require_customer, products_by_id, escape_like
 from utils.invoice_generator import generate_invoice
 
 PRODUCTS_PER_PAGE = 12
@@ -14,49 +15,70 @@ customer_bp = Blueprint('customer', __name__)
 @require_customer
 def dashboard():
     customer_id = session['customer_id']
-    customer = Customer.query.get_or_404(customer_id)
+    customer = g.current_customer
 
-    total_orders = Order.query.filter_by(customer_id=customer_id).count()
-    pending_orders = Order.query.filter_by(customer_id=customer_id, status='Pending').count()
-    delivered_orders = Order.query.filter_by(customer_id=customer_id, status='Delivered').count()
+    order_stats = db.session.query(
+        func.count(Order.id).label('total'),
+        func.coalesce(func.sum(case((Order.status == 'Pending', 1), else_=0)), 0).label('pending'),
+        func.coalesce(func.sum(case((Order.status == 'Delivered', 1), else_=0)), 0).label('delivered'),
+    ).filter(Order.customer_id == customer_id).one()
+
     cart_count = Cart.query.filter_by(customer_id=customer_id).count()
-    recent_orders = Order.query.filter_by(customer_id=customer_id).order_by(Order.id.desc()).limit(5).all()
 
     return render_template(
         'dashboard.html',
         customer=customer,
-        total_orders=total_orders,
-        pending_orders=pending_orders,
-        delivered_orders=delivered_orders,
+        total_orders=order_stats.total,
+        pending_orders=order_stats.pending,
+        delivered_orders=order_stats.delivered,
         cart_count=cart_count,
-        recent_orders=recent_orders
     )
 
 
 @customer_bp.route('/products')
 def products():
     # Accessible to both logged-in customers and admins (different querysets)
-    if 'customer_id' not in session and 'admin_id' not in session:
+    if 'admin_id' in session:
+        admin = db.session.get(
+            __import__('models').Admin, session['admin_id']
+        )
+        if not admin:
+            session.pop('admin_id', None)
+            return redirect('/admin_login')
+        admin_logged_in = True
+    elif 'customer_id' in session:
+        cust = db.session.get(Customer, session['customer_id'])
+        if not cust:
+            session.pop('customer_id', None)
+            return redirect('/login')
+        admin_logged_in = False
+    else:
         return redirect('/login')
 
-    order_id = request.args.get('order_id')
-    search = request.args.get('search', '').strip()
+    order_id = request.args.get('order_id', type=int)
+    if order_id is not None and not admin_logged_in:
+        order = db.session.get(Order, order_id)
+        if not order or order.customer_id != session['customer_id'] or order.status != 'Pending':
+            order_id = None
+    elif admin_logged_in:
+        order_id = None
+
+    search = request.args.get('search', '').strip()[:100]
     page = request.args.get('page', 1, type=int) or 1
     if page < 1:
         page = 1
 
-    if 'admin_id' in session:
-        query = Product.query.filter(Product.name.ilike(f"%{search}%"))
+    escaped_search = escape_like(search)
+    if admin_logged_in:
+        query = Product.query.filter(Product.name.ilike(f"%{escaped_search}%", escape="\\"))
     else:
         query = Product.query.filter(
             Product.is_active == True,
-            Product.name.ilike(f"%{search}%")
+            Product.name.ilike(f"%{escaped_search}%", escape="\\")
         )
 
     pagination = query.paginate(page=page, per_page=PRODUCTS_PER_PAGE, error_out=False)
     products = pagination.items
-
-    admin_logged_in = 'admin_id' in session
 
     return render_template(
         'products.html',
@@ -72,7 +94,7 @@ def products():
 @require_customer
 def add_to_cart(product_id):
     customer_id = session['customer_id']
-    product = Product.query.get_or_404(product_id)
+    product = db.get_or_404(Product, product_id)
 
     # Only allow active products
     if not product.is_active:
@@ -145,7 +167,7 @@ def remove_from_cart(product_id):
 @require_customer
 def increase_quantity(product_id):
     customer_id = session['customer_id']
-    product = Product.query.get_or_404(product_id)
+    product = db.get_or_404(Product, product_id)
     if not product.is_active:
         flash('Product is not available.')
         return redirect('/cart')
@@ -182,7 +204,7 @@ def decrease_quantity(product_id):
 @customer_bp.route('/profile', methods=['GET', 'POST'])
 @require_customer
 def profile():
-    customer = Customer.query.get_or_404(session['customer_id'])
+    customer = g.current_customer
 
     if request.method == 'POST':
         name = request.form.get('name', '').strip()
@@ -201,6 +223,10 @@ def profile():
 
         if not all([name, shop_name, mobile, city, address]):
             flash('All fields are required.')
+            return render_template('profile.html', customer=customer, form_data=form_data)
+
+        if len(name) > 100 or len(shop_name) > 150 or len(city) > 100 or len(address) > 1000:
+            flash('One or more fields exceed the maximum allowed length.')
             return render_template('profile.html', customer=customer, form_data=form_data)
 
         if not re.match(r'^\d{7,15}$', mobile):
@@ -223,7 +249,7 @@ def profile():
 @customer_bp.route("/download_invoice/<int:order_id>")
 @require_customer
 def download_invoice(order_id):
-    order = Order.query.get_or_404(order_id)
+    order = db.get_or_404(Order, order_id)
 
     if order.customer_id != session["customer_id"]:
         abort(403)

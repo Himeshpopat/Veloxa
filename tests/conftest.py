@@ -12,7 +12,7 @@ os.environ["ORDER_EMAIL_RECEIVER"] = "orders@veloxa.test"
 os.environ["BREVO_API_KEY"] = "test-brevo-key"
 
 from app import app as flask_app  # noqa: E402
-from models import db, Customer, Admin, Product, Cart, Order, OrderItem  # noqa: E402
+from models import db, ensure_indexes_and_constraints, Customer, Admin, Product, Cart, Order, OrderItem  # noqa: E402
 from routes.extensions import limiter  # noqa: E402
 from werkzeug.security import generate_password_hash  # noqa: E402
 
@@ -39,6 +39,7 @@ def app():
     with flask_app.app_context():
         db.drop_all()
         db.create_all()
+        ensure_indexes_and_constraints()
         # Reset in-memory rate limiter between tests
         try:
             limiter._storage.reset()

@@ -1,6 +1,6 @@
-from flask import Blueprint, render_template, request, session, redirect, flash, abort, current_app
+from flask import Blueprint, render_template, request, session, redirect, flash, abort, current_app, g
 
-from models import db, Customer, Product, Cart, Order, OrderItem
+from models import db, Customer, Admin, Product, Cart, Order, OrderItem
 from routes.helpers import require_customer, logger, products_by_id
 from utils.brevo_email import send_email
 
@@ -18,13 +18,19 @@ def place_order():
         return redirect('/cart')
 
     products = products_by_id(item.product_id for item in cart_items)
-
+    requested_qty = {}
     for item in cart_items:
-        product = products.get(item.product_id)
+        requested_qty[item.product_id] = requested_qty.get(item.product_id, 0) + (item.quantity or 0)
+
+    for product_id, qty in requested_qty.items():
+        product = products.get(product_id)
         if not product or not product.is_active:
-            flash(f'A product in your cart is no longer available.')
+            flash('A product in your cart is no longer available.')
             return redirect('/cart')
-        if item.quantity > product.stock:
+        if qty <= 0:
+            flash('Invalid item quantity in cart.')
+            return redirect('/cart')
+        if qty > product.stock:
             flash(f'Only {product.stock} units of {product.name} are available.')
             return redirect('/cart')
 
@@ -32,8 +38,8 @@ def place_order():
     db.session.add(order)
     db.session.flush()
 
-    for item in cart_items:
-        order_item = OrderItem(order_id=order.id, product_id=item.product_id, quantity=item.quantity)
+    for product_id, qty in requested_qty.items():
+        order_item = OrderItem(order_id=order.id, product_id=product_id, quantity=qty)
         db.session.add(order_item)
 
     for item in cart_items:
@@ -41,7 +47,7 @@ def place_order():
 
     db.session.commit()
 
-    customer = Customer.query.get(customer_id)
+    customer = g.current_customer
 
     order_body = (
         f"New Order Received\n\n"
@@ -77,10 +83,19 @@ def my_orders():
 
 @orders_bp.route('/order_details/<int:order_id>')
 def order_details(order_id):
-    order = Order.query.get_or_404(order_id)
+    order = db.get_or_404(Order, order_id)
 
-    if 'admin_id' not in session:
+    if 'admin_id' in session:
+        admin = db.session.get(Admin, session['admin_id'])
+        if not admin:
+            session.pop('admin_id', None)
+            return redirect('/admin_login')
+    else:
         if 'customer_id' not in session:
+            return redirect('/login')
+        cust = db.session.get(Customer, session['customer_id'])
+        if not cust:
+            session.pop('customer_id', None)
             return redirect('/login')
         # Ownership check
         if order.customer_id != session['customer_id']:
@@ -100,7 +115,16 @@ def order_details(order_id):
         total += item_total
         order_data.append({'product': product, 'quantity': item.quantity, 'item_total': item_total})
 
-    customer = Customer.query.get(order.customer_id)
+    customer = db.session.get(Customer, order.customer_id)
+    if customer is None:
+        customer = {
+            'name': 'Deleted Customer',
+            'shop_name': '-',
+            'mobile': '-',
+            'city': '-',
+            'address': '-',
+            'email': '-',
+        }
 
     return render_template(
         'order_details.html',
@@ -115,16 +139,22 @@ def order_details(order_id):
 @require_customer
 def customer_cancel_order(order_id):
     customer_id = session['customer_id']
-    order = Order.query.get_or_404(order_id)
+    order = db.get_or_404(Order, order_id)
 
-    # Ownership + status check
+    # Ownership + atomic status check
     if order.customer_id != customer_id:
         abort(403)
 
-    if order.status == 'Pending':
-        order.status = 'Cancelled'
+    updated = db.session.query(Order).filter(
+        Order.id == order_id,
+        Order.customer_id == customer_id,
+        Order.status == 'Pending',
+    ).update({'status': 'Cancelled'}, synchronize_session=False)
+    if updated:
         db.session.commit()
         logger.info("Customer %s cancelled order %s", customer_id, order_id)
+    else:
+        db.session.rollback()
 
     return redirect('/my_orders')
 
@@ -133,7 +163,7 @@ def customer_cancel_order(order_id):
 @require_customer
 def edit_order(order_id):
     customer_id = session['customer_id']
-    order = Order.query.get_or_404(order_id)
+    order = db.get_or_404(Order, order_id)
 
     if order.customer_id != customer_id:
         abort(403)
@@ -177,9 +207,9 @@ def edit_order(order_id):
 @require_customer
 def increase_order_quantity(item_id):
     customer_id = session['customer_id']
-    item = OrderItem.query.get_or_404(item_id)
-    order = Order.query.get_or_404(item.order_id)
-    product = Product.query.get_or_404(item.product_id)
+    item = db.get_or_404(OrderItem, item_id)
+    order = db.get_or_404(Order, item.order_id)
+    product = db.get_or_404(Product, item.product_id)
 
     # Ownership check
     if order.customer_id != customer_id:
@@ -205,18 +235,14 @@ def increase_order_quantity(item_id):
 @require_customer
 def decrease_order_quantity(item_id):
     customer_id = session['customer_id']
-    item = OrderItem.query.get_or_404(item_id)
-    order = Order.query.get_or_404(item.order_id)
+    item = db.get_or_404(OrderItem, item_id)
+    order = db.get_or_404(Order, item.order_id)
 
     if order.customer_id != customer_id:
         abort(403)
 
     if order.status != 'Pending':
         abort(403)
-
-    if not product.is_active:
-        flash('Product is not available.')
-        return redirect(f'/edit_order/{item.order_id}')
 
     if item.quantity > 1:
         item.quantity -= 1
@@ -237,18 +263,14 @@ def decrease_order_quantity(item_id):
 @require_customer
 def remove_order_item(item_id):
     customer_id = session['customer_id']
-    item = OrderItem.query.get_or_404(item_id)
-    order = Order.query.get_or_404(item.order_id)
+    item = db.get_or_404(OrderItem, item_id)
+    order = db.get_or_404(Order, item.order_id)
 
     if order.customer_id != customer_id:
         abort(403)
 
     if order.status != 'Pending':
         abort(403)
-
-    if not product.is_active:
-        flash('Product is not available.')
-        return redirect(f'/edit_order/{item.order_id}')
 
     remaining_items = OrderItem.query.filter_by(order_id=order.id).count()
     if remaining_items <= 1:
@@ -264,7 +286,7 @@ def remove_order_item(item_id):
 @orders_bp.route('/add_to_order/<int:order_id>/<int:product_id>', methods=['POST'])
 @require_customer
 def add_to_order(order_id, product_id):
-    order = Order.query.get_or_404(order_id)
+    order = db.get_or_404(Order, order_id)
 
     if order.customer_id != session['customer_id']:
         abort(403)
@@ -272,11 +294,7 @@ def add_to_order(order_id, product_id):
     if order.status != 'Pending':
         abort(403)
 
-    if not product.is_active:
-        flash('Product is not available.')
-        return redirect(f'/edit_order/{item.order_id}')
-
-    product = Product.query.get_or_404(product_id)
+    product = db.get_or_404(Product, product_id)
 
     if not product.is_active:
         flash('Product is not available.')
