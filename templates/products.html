@@ -82,12 +82,9 @@ Products
 
                         {% if product.is_active %}
 
-                        <form method="POST" action="/delete_product/{{ product.id }}" class="inline-action-form">
-                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                            <button type="submit" class="delete prod">
-                                Delete
-                            </button>
-                        </form>
+                        <button type="button" class="delete prod" data-bs-toggle="modal" data-bs-target="#deleteProductModal{{ product.id }}">
+                            Delete
+                        </button>
 
                         {% else %}
 
@@ -143,6 +140,33 @@ Products
         {% endfor %}
 
     </div>
+
+    {% if 'admin_id' in session %}
+    {% for product in products %}
+    {% if product.is_active %}
+    <div class="modal fade" id="deleteProductModal{{ product.id }}" tabindex="-1">
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title">Delete Product</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    Are you sure you want to delete <strong>{{ product.name }}</strong>?
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                    <form method="POST" action="/delete_product/{{ product.id }}">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <button type="submit" class="btn btn-danger">Yes, Delete</button>
+                    </form>
+                </div>
+            </div>
+        </div>
+    </div>
+    {% endif %}
+    {% endfor %}
+    {% endif %}
 
     {% if pagination and pagination.pages > 1 %}
 

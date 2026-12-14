@@ -11,6 +11,7 @@ from routes.helpers import (
     UPLOAD_FOLDER,
     logger,
     products_by_id,
+    customers_by_id,
 )
 from utils.invoice_generator import generate_invoice
 
@@ -31,11 +32,26 @@ def admin_orders():
     page = request.args.get('page', 1, type=int) or 1
     if page < 1:
         page = 1
-    pagination = Order.query.order_by(Order.id.desc()).paginate(
+    status_filter = request.args.get('status', '').strip()
+    allowed_statuses = {'Pending', 'Confirmed', 'Delivered', 'Cancelled'}
+    query = Order.query
+    if status_filter in allowed_statuses:
+        query = query.filter(Order.status == status_filter)
+    else:
+        status_filter = ''
+
+    pagination = query.order_by(Order.id.desc()).paginate(
         page=page, per_page=ORDERS_PER_PAGE, error_out=False
     )
     orders = pagination.items
-    return render_template('admin_orders.html', orders=orders, pagination=pagination)
+    customers = customers_by_id(order.customer_id for order in orders)
+    return render_template(
+        'admin_orders.html',
+        orders=orders,
+        pagination=pagination,
+        customers=customers,
+        status_filter=status_filter,
+    )
 
 
 @admin_bp.route('/add_product', methods=['GET', 'POST'])
@@ -82,7 +98,7 @@ def add_product():
             image_url = result["secure_url"]
         except Exception as e:
             logger.exception("Cloudinary upload failed in add_product: %s", e)
-            flash('Image upload failed. Please try again.')
+            flash('Image upload failed. Please try again.', 'danger')
             return render_template('add_product.html', form_data=form_data)
 
         product = Product(
@@ -146,7 +162,7 @@ def edit_product(product_id):
                 product.image = result["secure_url"]
             except Exception as e:
                 logger.exception("Cloudinary upload failed in edit_product: %s", e)
-                flash('Image upload failed. Please try again.')
+                flash('Image upload failed. Please try again.', 'danger')
                 return render_template('add_product.html', product=product, form_data=form_data)
 
         product.name = name
@@ -156,6 +172,7 @@ def edit_product(product_id):
 
         db.session.commit()
         logger.info("Admin updated product id=%s", product_id)
+        flash("Product updated successfully.", "success")
         return redirect('/products')
 
     return render_template('add_product.html', product=product, form_data={})
@@ -191,7 +208,7 @@ def confirm_order(order_id):
 
     order_items = OrderItem.query.filter_by(order_id=order.id).all()
     if not order_items:
-        flash('Cannot confirm an empty order.')
+        flash('Cannot confirm an empty order.', 'warning')
         return redirect('/admin_orders')
 
     # Atomically claim the Pending -> Confirmed transition
@@ -214,7 +231,7 @@ def confirm_order(order_id):
         product = products.get(product_id)
         if not product or qty <= 0:
             db.session.rollback()
-            flash(f'Insufficient stock for {product.name if product else "a product"}.')
+            flash(f'Insufficient stock for {product.name if product else "a product"}.', 'danger')
             return redirect('/admin_orders')
 
         updated = db.session.query(Product).filter(
@@ -223,11 +240,12 @@ def confirm_order(order_id):
         ).update({Product.stock: Product.stock - qty}, synchronize_session=False)
         if not updated:
             db.session.rollback()
-            flash(f'Insufficient stock for {product.name}.')
+            flash(f'Insufficient stock for {product.name}.', 'danger')
             return redirect('/admin_orders')
 
     db.session.commit()
     logger.info("Admin confirmed order %s", order_id)
+    flash(f'Order #{order_id} confirmed.', 'success')
     return redirect('/admin_orders')
 
 

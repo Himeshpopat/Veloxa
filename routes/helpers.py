@@ -87,6 +87,15 @@ def products_by_id(product_ids):
     return {p.id: p for p in products}
 
 
+def customers_by_id(customer_ids):
+    """Batch-fetch customers for a list of ids in a single query."""
+    ids = {cid for cid in customer_ids if cid is not None}
+    if not ids:
+        return {}
+    customers = Customer.query.filter(Customer.id.in_(ids)).all()
+    return {c.id: c for c in customers}
+
+
 def require_customer(f):
     """Route decorator: redirect to /login if no valid customer is logged in."""
     @wraps(f)

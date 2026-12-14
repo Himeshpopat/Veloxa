@@ -38,7 +38,7 @@ Order Details
                 </span>
 
                 <span class="order-total-value">
-                    ₹{{ total|round|int }}.00
+                    ₹{{ "%.2f"|format(total) }}
                 </span>
 
             </div>

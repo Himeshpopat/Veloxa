@@ -11,8 +11,11 @@ My Orders
     <h2 class="cart-heading">
         My Orders
         <span class="orders-count">
-            ({{ orders|length }} Orders)
+            ({{ orders|length }} {% if status_filter %}{{ status_filter }} {% endif %}Orders)
         </span>
+        {% if status_filter %}
+        <a href="/my_orders" class="btn btn-sm btn-outline-secondary ms-2">Show All</a>
+        {% endif %}
     </h2>
 
     {% if orders %}

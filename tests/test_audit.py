@@ -3,7 +3,7 @@ import json
 import base64
 from unittest.mock import patch
 import pytest
-from models import db, Customer, Product, Cart, Order, OrderItem
+from models import db, Customer, Product, Cart, Order, OrderItem, PasswordResetToken, utcnow_naive
 from tests.conftest import extract_csrf
 
 
@@ -816,3 +816,292 @@ class TestUsabilityFixes:
         assert r.status_code == 200
         # Both desktop navbar and mobile offcanvas have /logout forms
         assert r.data.count(b'action="/logout"') >= 2
+
+
+class TestForgotPasswordAndResetSecurity:
+    def test_forgot_password_prevents_account_enumeration(self, client, seed_users):
+        """Identical user-visible response for existing and non-existing emails."""
+        r = client.get("/forgot_password")
+        csrf = extract_csrf(r.data)
+
+        with patch("routes.auth.send_email") as mock_send_existing:
+            r_exist = client.post(
+                "/forgot_password",
+                data={"csrf_token": csrf, "email": "ALICE@example.com"},
+                follow_redirects=True,
+            )
+            assert mock_send_existing.called
+
+        r2 = client.get("/forgot_password")
+        csrf2 = extract_csrf(r2.data)
+        with patch("routes.auth.send_email") as mock_send_missing:
+            r_missing = client.post(
+                "/forgot_password",
+                data={"csrf_token": csrf2, "email": "nobody@example.com"},
+                follow_redirects=True,
+            )
+            assert not mock_send_missing.called
+
+        expected = b"If an account with that email exists, a password reset link has been sent."
+        assert expected in r_exist.data
+        assert expected in r_missing.data
+
+    def test_reset_password_full_single_use_and_login_flow(self, client, app, seed_users):
+        """Token works once, stores only hash in DB, resets password, clears session, and rejects replay."""
+        import re
+
+        captured_links = []
+
+        def fake_send(to_email, subject, body):
+            m = re.search(r"(/reset_password/[^\s]+)", body)
+            if m:
+                captured_links.append(m.group(1))
+
+        # Log in first to verify password reset clears active session
+        r_login = client.get("/login")
+        client.post(
+            "/login",
+            data={"csrf_token": extract_csrf(r_login.data), "email": "alice@example.com", "password": "Password123!"},
+        )
+
+        r = client.get("/forgot_password")
+        with patch("routes.auth.send_email", side_effect=fake_send):
+            r = client.post(
+                "/forgot_password",
+                data={"csrf_token": extract_csrf(r.data), "email": "alice@example.com"},
+                follow_redirects=True,
+            )
+        assert len(captured_links) == 1
+        reset_path = captured_links[0]
+        raw_token = reset_path.rsplit("/", 1)[-1]
+
+        # DB stores hash, never raw token
+        with app.app_context():
+            rec = PasswordResetToken.query.filter_by(customer_id=seed_users["cust1_id"]).first()
+            assert rec is not None
+            assert rec.token_hash != raw_token
+            assert len(rec.token_hash) == 64
+
+        # Mismatched passwords rejected without consuming token
+        r = client.get(reset_path)
+        assert r.status_code == 200
+        csrf_reset = extract_csrf(r.data)
+        r = client.post(
+            reset_path,
+            data={"csrf_token": csrf_reset, "password": "NewPassword123!", "confirm_password": "DifferentPassword1!"},
+        )
+        assert b"Passwords do not match." in r.data
+
+        # Valid password reset succeeds
+        r = client.post(
+            reset_path,
+            data={"csrf_token": extract_csrf(r.data), "password": "NewPassword123!", "confirm_password": "NewPassword123!"},
+            follow_redirects=True,
+        )
+        assert b"Your password has been reset successfully" in r.data
+
+        with client.session_transaction() as sess:
+            assert "customer_id" not in sess
+
+        # Replay of the same token must fail
+        r_replay = client.get(reset_path, follow_redirects=True)
+        assert b"invalid or has expired" in r_replay.data
+
+        # Old password fails, new password succeeds
+        r = client.get("/login")
+        r_old = client.post(
+            "/login",
+            data={"csrf_token": extract_csrf(r.data), "email": "alice@example.com", "password": "Password123!"},
+        )
+        assert b"Invalid Email or Password" in r_old.data
+
+        r_new = client.post(
+            "/login",
+            data={"csrf_token": extract_csrf(r_old.data), "email": "alice@example.com", "password": "NewPassword123!"},
+            follow_redirects=False,
+        )
+        assert r_new.status_code == 302 and "/dashboard" in r_new.location
+
+    def test_expired_reset_token_rejected_and_prior_token_invalidated(self, client, app, seed_users):
+        """Expired tokens fail; requesting a second token invalidates the first."""
+        import re
+        from datetime import timedelta
+
+        links = []
+
+        def fake_send(to_email, subject, body):
+            m = re.search(r"(/reset_password/[^\s]+)", body)
+            if m:
+                links.append(m.group(1))
+
+        with patch("routes.auth.send_email", side_effect=fake_send):
+            r = client.get("/forgot_password")
+            client.post("/forgot_password", data={"csrf_token": extract_csrf(r.data), "email": "alice@example.com"})
+            r = client.get("/forgot_password")
+            client.post("/forgot_password", data={"csrf_token": extract_csrf(r.data), "email": "alice@example.com"})
+
+        assert len(links) == 2
+        # First link is now invalidated
+        r1 = client.get(links[0], follow_redirects=True)
+        assert b"invalid or has expired" in r1.data
+
+        # Expire second link in DB
+        with app.app_context():
+            rec = PasswordResetToken.query.filter_by(customer_id=seed_users["cust1_id"], used_at=None).first()
+            rec.expires_at = utcnow_naive() - timedelta(minutes=1)
+            db.session.commit()
+
+        r2 = client.get(links[1], follow_redirects=True)
+        assert b"invalid or has expired" in r2.data
+
+    def test_forgot_password_email_failure_leaves_no_active_token(self, client, app, seed_users):
+        r = client.get("/forgot_password")
+        with patch("routes.auth.send_email", side_effect=RuntimeError("Brevo down")):
+            resp = client.post(
+                "/forgot_password",
+                data={"csrf_token": extract_csrf(r.data), "email": "alice@example.com"},
+                follow_redirects=True,
+            )
+        assert b"If an account with that email exists" in resp.data
+        with app.app_context():
+            assert PasswordResetToken.query.filter_by(customer_id=seed_users["cust1_id"]).count() == 0
+
+    def test_security_headers_include_cache_control_and_permissions_policy(self, client):
+        r = client.get("/login")
+        assert r.headers.get("Cache-Control") == "no-store"
+        assert r.headers.get("Permissions-Policy") == "geolocation=(), microphone=(), camera=()"
+        assert b'href="/forgot_password"' in r.data
+
+
+class TestAllUsabilityAndIntegrationFixes:
+    def test_fractional_rupee_formatting_in_cart_and_order_details(self, client, app, seed_users):
+        with app.app_context():
+            p = Product(name="Fractional Item", mrp=20.00, price=10.75, stock=10, is_active=True, image="f.png")
+            db.session.add(p)
+            db.session.flush()
+            db.session.add(Cart(customer_id=seed_users["cust1_id"], product_id=p.id, quantity=1))
+            o = Order(customer_id=seed_users["cust1_id"], status="Pending")
+            db.session.add(o)
+            db.session.flush()
+            db.session.add(OrderItem(order_id=o.id, product_id=p.id, quantity=1))
+            db.session.commit()
+            oid = o.id
+
+        r = client.get("/login")
+        client.post("/login", data={"csrf_token": extract_csrf(r.data), "email": "alice@example.com", "password": "Password123!"})
+
+        r_cart = client.get("/cart")
+        assert "₹10.75".encode("utf-8") in r_cart.data
+
+        r_details = client.get(f"/order_details/{oid}")
+        assert "₹10.75".encode("utf-8") in r_details.data
+
+    def test_fallback_no_image_asset_exists_and_edit_product_guards_onerror(self, client, app, seed_users):
+        with app.app_context():
+            p = Product(name="Fallback Prod", mrp=100, price=90, stock=5, is_active=True, image="/bad.png")
+            db.session.add(p)
+            db.session.commit()
+            pid = p.id
+
+        r_img = client.get("/static/images/no-image.png")
+        assert r_img.status_code == 200
+        assert r_img.data.startswith(b"\x89PNG\r\n\x1a\n")
+
+        r = client.get("/admin_login")
+        client.post("/admin_login", data={"csrf_token": extract_csrf(r.data), "username": "admin", "password": "AdminPass123!"})
+        r_edit = client.get(f"/edit_product/{pid}")
+        assert b"this.onerror=null;this.src='/static/images/no-image.png'" in r_edit.data
+
+    def test_admin_orders_displays_customer_info_filters_status_and_avoids_n_plus_1(self, client, app, seed_users):
+        from sqlalchemy import event
+
+        with app.app_context():
+            orders = [
+                Order(customer_id=seed_users["cust1_id"], status="Pending"),
+                Order(customer_id=seed_users["cust2_id"], status="Confirmed"),
+                Order(customer_id=seed_users["cust1_id"], status="Delivered"),
+            ]
+            db.session.add_all(orders)
+            db.session.commit()
+
+        r = client.get("/admin_login")
+        client.post("/admin_login", data={"csrf_token": extract_csrf(r.data), "username": "admin", "password": "AdminPass123!"})
+
+        queries = []
+        with app.app_context():
+            def on_q(conn, cursor, stmt, *args):
+                queries.append(stmt)
+            event.listen(db.engine, "before_cursor_execute", on_q)
+            r_all = client.get("/admin_orders")
+            event.remove(db.engine, "before_cursor_execute", on_q)
+
+        assert r_all.status_code == 200
+        assert b"Alice Wholesale" in r_all.data
+        assert b"Bob Traders" in r_all.data
+        assert len(queries) <= 4, f"Expected <=4 queries on /admin_orders, got {len(queries)}"
+
+        r_pending = client.get("/admin_orders?status=Pending")
+        assert b"Alice Wholesale" in r_pending.data
+        assert b"Bob Traders" not in r_pending.data
+
+    def test_admin_products_has_delete_confirmation_modal(self, client, app, seed_users):
+        with app.app_context():
+            p = Product(name="Modal Delete Item", mrp=100, price=80, stock=5, is_active=True, image="m.png")
+            db.session.add(p)
+            db.session.commit()
+            pid = p.id
+
+        r = client.get("/admin_login")
+        client.post("/admin_login", data={"csrf_token": extract_csrf(r.data), "username": "admin", "password": "AdminPass123!"})
+        r_prods = client.get("/products")
+        assert f'data-bs-target="#deleteProductModal{pid}"'.encode() in r_prods.data
+        assert f'id="deleteProductModal{pid}"'.encode() in r_prods.data
+        assert b"Yes, Delete" in r_prods.data
+
+    def test_flash_alert_categories_and_clickable_dashboard_stats(self, client, app, seed_users):
+        with app.app_context():
+            db.session.add_all([
+                Order(customer_id=seed_users["cust1_id"], status="Pending"),
+                Order(customer_id=seed_users["cust1_id"], status="Delivered"),
+            ])
+            db.session.commit()
+
+        # Danger alert on invalid login
+        r = client.get("/login")
+        r_fail = client.post(
+            "/login",
+            data={"csrf_token": extract_csrf(r.data), "email": "alice@example.com", "password": "WrongPassword!"},
+        )
+        assert b"alert-danger" in r_fail.data
+
+        # Valid login -> clickable dashboard cards
+        r_ok = client.post(
+            "/login",
+            data={"csrf_token": extract_csrf(r_fail.data), "email": "alice@example.com", "password": "Password123!"},
+            follow_redirects=True,
+        )
+        assert b'href="/my_orders"' in r_ok.data
+        assert b'href="/my_orders?status=Pending"' in r_ok.data
+        assert b'href="/cart"' in r_ok.data
+        assert b'href="/my_orders?status=Delivered"' in r_ok.data
+
+        # Customer status filtering on /my_orders
+        r_pend = client.get("/my_orders?status=Pending")
+        assert b"Pending Orders" in r_pend.data
+        assert b"Show All" in r_pend.data
+
+        # Success alert on profile update
+        r_prof = client.get("/profile")
+        r_upd = client.post(
+            "/profile",
+            data={
+                "csrf_token": extract_csrf(r_prof.data),
+                "name": "Alice Shop",
+                "shop_name": "Alice Wholesale",
+                "mobile": "9876543210",
+                "city": "Mumbai",
+                "address": "123 Market St",
+            },
+            follow_redirects=True,
+        )
+        assert b"alert-success" in r_upd.data

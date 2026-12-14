@@ -76,9 +76,16 @@ def place_order():
 @require_customer
 def my_orders():
     customer_id = session['customer_id']
-    orders = Order.query.filter_by(customer_id=customer_id).order_by(Order.id.desc()).all()
+    status_filter = request.args.get('status', '').strip()
+    allowed_statuses = {'Pending', 'Confirmed', 'Delivered', 'Cancelled'}
+    query = Order.query.filter_by(customer_id=customer_id)
+    if status_filter in allowed_statuses:
+        query = query.filter(Order.status == status_filter)
+    else:
+        status_filter = ''
+    orders = query.order_by(Order.id.desc()).all()
 
-    return render_template('my_orders.html', orders=orders)
+    return render_template('my_orders.html', orders=orders, status_filter=status_filter)
 
 
 @orders_bp.route('/order_details/<int:order_id>')
@@ -341,6 +348,9 @@ def save_order(order_id):
         product = products.get(item.product_id)
         if not product or not product.is_active:
             flash('A product in your order is no longer available.', 'warning')
+            return redirect(f'/edit_order/{order_id}')
+        if not item.quantity or item.quantity <= 0:
+            flash('Invalid item quantity in order.', 'warning')
             return redirect(f'/edit_order/{order_id}')
         if item.quantity > product.stock:
             flash(f'Only {product.stock} units of {product.name} are available in stock.', 'warning')

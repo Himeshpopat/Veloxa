@@ -107,17 +107,17 @@ def add_to_cart(product_id):
         if cart_item.quantity < product.stock:
             cart_item.quantity += 1
             db.session.commit()
-            flash('Product added to cart.')
+            flash('Product added to cart.', 'success')
         else:
-            flash(f'Only {product.stock} units available in stock.')
+            flash(f'Only {product.stock} units available in stock.', 'warning')
     else:
         if product.stock > 0:
             cart_item = Cart(customer_id=customer_id, product_id=product_id, quantity=1)
             db.session.add(cart_item)
             db.session.commit()
-            flash('Product added to cart.')
+            flash('Product added to cart.', 'success')
         else:
-            flash('Product is out of stock.')
+            flash('Product is out of stock.', 'warning')
 
     return redirect('/products')
 
@@ -153,12 +153,7 @@ def cart():
 @require_customer
 def remove_from_cart(product_id):
     customer_id = session['customer_id']
-    cart_item = Cart.query.filter_by(customer_id=customer_id, product_id=product_id).first()
-
-    if not cart_item:
-        return redirect('/cart')
-
-    db.session.delete(cart_item)
+    Cart.query.filter_by(customer_id=customer_id, product_id=product_id).delete(synchronize_session=False)
     db.session.commit()
     return redirect('/cart')
 
@@ -240,7 +235,7 @@ def profile():
         customer.address = address
 
         db.session.commit()
-        flash('Profile Updated Successfully')
+        flash('Profile Updated Successfully', 'success')
         return redirect('/profile')
 
     return render_template('profile.html', customer=customer)

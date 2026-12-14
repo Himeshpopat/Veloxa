@@ -13,29 +13,29 @@ Customer Dashboard
 
 <div class="stats-grid">
 
-    <div class="stat-card orders-card">
+    <a href="/my_orders" class="stat-card orders-card text-decoration-none text-dark">
         <div class="stat-icon">📋</div>
         <h2>{{ total_orders }}</h2>
         <p>Total Orders</p>
-    </div>
+    </a>
 
-    <div class="stat-card pending-card">
+    <a href="/my_orders?status=Pending" class="stat-card pending-card text-decoration-none text-dark">
         <div class="stat-icon">⏳</div>
         <h2>{{ pending_orders }}</h2>
         <p>Pending Orders</p>
-    </div>
+    </a>
 
-    <div class="stat-card cart-stat-card">
+    <a href="/cart" class="stat-card cart-stat-card text-decoration-none text-dark">
         <div class="stat-icon">🛒</div>
         <h2>{{ cart_count }}</h2>
         <p>Cart Items</p>
-    </div>
+    </a>
 
-    <div class="stat-card delivered-card">
+    <a href="/my_orders?status=Delivered" class="stat-card delivered-card text-decoration-none text-dark">
         <div class="stat-icon">✅</div>
         <h2>{{ delivered_orders }}</h2>
         <p>Delivered Orders</p>
-    </div>
+    </a>
 
 </div>
 

@@ -1,25 +1,41 @@
-from flask import Blueprint, render_template, request, session, redirect, flash, current_app
+from flask import Blueprint, render_template, request, session, redirect, flash, current_app, url_for
 from werkzeug.security import generate_password_hash, check_password_hash
 from email_validator import validate_email, EmailNotValidError
 from sqlalchemy import func
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import hashlib
 import hmac
+import os
 import secrets
 import re
 
 from utils.brevo_email import send_email
 
-from models import db, Customer, Admin
+from models import db, Customer, Admin, PasswordResetToken, utcnow_naive
 from routes.extensions import limiter
 from routes.helpers import logger
 
 IST = ZoneInfo("Asia/Kolkata")
 MAX_OTP_ATTEMPTS = 5
+RESET_TOKEN_EXPIRY_MINUTES = 15
 
 auth_bp = Blueprint('auth', __name__)
+
+
+def _hash_reset_token(raw_token: str) -> str:
+    """Compute SHA-256 hex digest for storing password reset tokens safely."""
+    return hashlib.sha256(raw_token.encode('utf-8')).hexdigest()
+
+
+def _build_reset_url(raw_token: str) -> str:
+    """Build password reset URL using configured APP_BASE_URL when set to prevent Host header poisoning."""
+    base_url = os.getenv("APP_BASE_URL", "").strip().rstrip("/")
+    path = url_for('auth.reset_password', token=raw_token)
+    if base_url:
+        return f"{base_url}{path}"
+    return url_for('auth.reset_password', token=raw_token, _external=True)
 
 
 def _hash_otp(otp: str) -> str:
@@ -38,7 +54,7 @@ def _clear_otp_session() -> None:
 
 
 @auth_bp.route('/login', methods=['GET', 'POST'])
-@limiter.limit("10 per minute")
+@limiter.limit("10 per minute", methods=["POST"])
 def login():
     if request.method == 'POST':
         email = request.form.get('email', '').strip().lower()
@@ -59,14 +75,14 @@ def login():
             return redirect('/dashboard')
 
         logger.warning("Failed login attempt for email: [redacted]")
-        flash('Invalid Email or Password')
+        flash('Invalid Email or Password', 'danger')
         return render_template('login.html', email=email)
 
     return render_template('login.html', email='')
 
 
 @auth_bp.route('/register', methods=['GET', 'POST'])
-@limiter.limit("5 per minute")
+@limiter.limit("5 per minute", methods=["POST"])
 def register():
     if request.method == 'POST':
         name = request.form.get('name', '').strip()
@@ -141,7 +157,7 @@ def register():
         except Exception as e:
             logger.exception("Failed to send registration OTP email: %s", e)
             _clear_otp_session()
-            flash("Unable to send OTP at the moment. Please try again later.")
+            flash("Unable to send OTP at the moment. Please try again later.", 'danger')
             return render_template('register.html', show_otp=False, form_data=form_data)
 
         session['otp_hash'] = _hash_otp(otp)
@@ -179,7 +195,7 @@ def verify_otp():
 
     if datetime.now(IST) - otp_time > timedelta(minutes=5):
         _clear_otp_session()
-        flash('OTP Expired. Please register again.')
+        flash('OTP Expired. Please register again.', 'danger')
         return redirect('/register')
 
     if hmac.compare_digest(_hash_otp(entered_otp), session.get('otp_hash', '')):
@@ -215,17 +231,17 @@ def verify_otp():
         _clear_otp_session()
 
         logger.info("New customer registered successfully.")
-        flash('Registration Successful')
+        flash('Registration Successful', 'success')
         return redirect('/login')
 
     attempts = session.get('otp_attempts', 0) + 1
     if attempts >= MAX_OTP_ATTEMPTS:
         _clear_otp_session()
-        flash('Too many invalid OTP attempts. Please register again.')
+        flash('Too many invalid OTP attempts. Please register again.', 'danger')
         return redirect('/register')
 
     session['otp_attempts'] = attempts
-    flash('Invalid OTP')
+    flash('Invalid OTP', 'danger')
     otp_email = session.get('registration_data', {}).get('email', '')
     return render_template('register.html', show_otp=True, form_data={}, otp_email=otp_email)
 
@@ -256,14 +272,14 @@ def resend_otp():
 
     except Exception as e:
         logger.exception("Failed to resend OTP email: %s", e)
-        flash("Unable to resend OTP. Please try again later.")
+        flash("Unable to resend OTP. Please try again later.", 'danger')
         return render_template("register.html", show_otp=True, form_data={}, otp_email=email)
 
     session['otp_hash'] = _hash_otp(otp)
     session['otp_time'] = datetime.now(IST).isoformat()
     session['otp_attempts'] = 0
 
-    flash("New OTP sent successfully.")
+    flash("New OTP sent successfully.", 'success')
     return render_template("register.html", show_otp=True, form_data={}, otp_email=email)
 
 
@@ -274,7 +290,7 @@ def logout():
 
 
 @auth_bp.route('/admin_login', methods=['GET', 'POST'])
-@limiter.limit("10 per minute")
+@limiter.limit("10 per minute", methods=["POST"])
 def admin_login():
     if request.method == 'POST':
         username = request.form.get('username', '').strip()
@@ -294,7 +310,7 @@ def admin_login():
             return redirect('/admin_dashboard')
 
         logger.warning("Failed admin login attempt for username: [redacted]")
-        flash('Invalid Username or Password')
+        flash('Invalid Username or Password', 'danger')
         return render_template('admin_login.html', username=username)
 
     return render_template('admin_login.html', username='')
@@ -304,3 +320,129 @@ def admin_login():
 def admin_logout():
     session.clear()
     return redirect('/admin_login')
+
+
+@auth_bp.route('/forgot_password', methods=['GET', 'POST'])
+@limiter.limit("5 per minute", methods=["POST"])
+def forgot_password():
+    if request.method == 'POST':
+        raw_email = request.form.get('email', '').strip()
+        if not raw_email:
+            flash('Email address is required.')
+            return render_template('forgot_password.html', email=raw_email)
+
+        if len(raw_email) > 100:
+            flash('Invalid email format.')
+            return render_template('forgot_password.html', email=raw_email[:100])
+
+        try:
+            email = validate_email(raw_email, check_deliverability=False).normalized.lower()
+        except EmailNotValidError:
+            flash('Invalid email format.')
+            return render_template('forgot_password.html', email=raw_email)
+
+        customer = Customer.query.filter(func.lower(Customer.email) == email).first()
+        if customer:
+            now = utcnow_naive()
+            raw_token = secrets.token_urlsafe(32)
+            token_hash = _hash_reset_token(raw_token)
+            expires_at = now + timedelta(minutes=RESET_TOKEN_EXPIRY_MINUTES)
+
+            try:
+                db.session.query(PasswordResetToken).filter(
+                    PasswordResetToken.customer_id == customer.id,
+                    PasswordResetToken.used_at.is_(None),
+                ).update({'used_at': now}, synchronize_session=False)
+
+                reset_entry = PasswordResetToken(
+                    customer_id=customer.id,
+                    token_hash=token_hash,
+                    expires_at=expires_at,
+                )
+                db.session.add(reset_entry)
+                db.session.flush()
+
+                reset_url = _build_reset_url(raw_token)
+                send_email(
+                    customer.email,
+                    "Veloxa Password Reset",
+                    f"""You requested a password reset for your Veloxa account.
+
+Reset your password using this link (valid for {RESET_TOKEN_EXPIRY_MINUTES} minutes):
+
+{reset_url}
+
+If you did not request this, you can safely ignore this email."""
+                )
+                db.session.commit()
+                logger.info("Password reset email sent for customer id=%s.", customer.id)
+            except Exception as e:
+                db.session.rollback()
+                logger.exception("Failed to process password reset request: %s", e)
+
+        flash('If an account with that email exists, a password reset link has been sent.', 'info')
+        return redirect('/login')
+
+    return render_template('forgot_password.html', email='')
+
+
+@auth_bp.route('/reset_password/<token>', methods=['GET', 'POST'])
+@limiter.limit("10 per minute")
+def reset_password(token):
+    if not token or len(token) > 128:
+        flash('This password reset link is invalid or has expired.')
+        return redirect('/forgot_password')
+
+    token_hash = _hash_reset_token(token)
+    now = utcnow_naive()
+    reset_record = PasswordResetToken.query.filter_by(token_hash=token_hash).first()
+
+    if not reset_record or reset_record.used_at is not None or reset_record.expires_at <= now:
+        flash('This password reset link is invalid or has expired.')
+        return redirect('/forgot_password')
+
+    if request.method == 'POST':
+        password = request.form.get('password', '')
+        confirm_password = request.form.get('confirm_password', '')
+
+        if len(password) < 8 or len(password) > 128:
+            flash('Password must be between 8 and 128 characters.')
+            return render_template('reset_password.html', token=token)
+
+        if password != confirm_password:
+            flash('Passwords do not match.')
+            return render_template('reset_password.html', token=token)
+
+        try:
+            consume_now = utcnow_naive()
+            consumed = db.session.query(PasswordResetToken).filter(
+                PasswordResetToken.id == reset_record.id,
+                PasswordResetToken.used_at.is_(None),
+                PasswordResetToken.expires_at > consume_now,
+            ).update({'used_at': consume_now}, synchronize_session=False)
+
+            if not consumed:
+                db.session.rollback()
+                flash('This password reset link is invalid or has expired.')
+                return redirect('/forgot_password')
+
+            customer = db.session.get(Customer, reset_record.customer_id)
+            if not customer:
+                db.session.rollback()
+                flash('This password reset link is invalid or has expired.')
+                return redirect('/forgot_password')
+
+            customer.password = generate_password_hash(password)
+            db.session.commit()
+        except SQLAlchemyError as e:
+            db.session.rollback()
+            logger.exception("Database error during password reset: %s", e)
+            flash('Unable to reset password right now. Please try again.')
+            return render_template('reset_password.html', token=token)
+
+        session.clear()
+        logger.info("Password reset completed for customer id=%s.", customer.id)
+        flash('Your password has been reset successfully. Please login.', 'success')
+        return redirect('/login')
+
+    return render_template('reset_password.html', token=token)

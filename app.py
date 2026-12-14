@@ -29,11 +29,15 @@ if proxy_x_for > 0:
 app.secret_key = os.getenv("SECRET_KEY")
 if not app.secret_key:
     raise RuntimeError("SECRET_KEY environment variable is not set.")
+if len(app.secret_key) < 16:
+    logger.warning("SECRET_KEY is shorter than recommended 16 characters.")
 
 # Session security
+_is_prod = os.getenv("RENDER", "").lower() == "true" or os.getenv("FLASK_ENV", "").lower() == "production"
+_secure_cookie_default = "true" if _is_prod else "false"
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
-app.config['SESSION_COOKIE_SECURE'] = os.getenv("SESSION_COOKIE_SECURE", "false").lower() == "true"
+app.config['SESSION_COOKIE_SECURE'] = os.getenv("SESSION_COOKIE_SECURE", _secure_cookie_default).lower() == "true"
 app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(hours=2)
 app.config['MAX_CONTENT_LENGTH'] = 10 * 1024 * 1024
 
@@ -90,6 +94,11 @@ def set_security_headers(response):
     response.headers["X-Frame-Options"] = "SAMEORIGIN"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    if request.is_secure:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    if not request.path.startswith("/static/"):
+        response.headers.setdefault("Cache-Control", "no-store")
     return response
 
 
@@ -110,6 +119,7 @@ def not_found(e):
 
 @app.errorhandler(500)
 def internal_error(e):
+    db.session.rollback()
     logger.exception("Internal server error: %s", e)
     return render_template('errors/500.html'), 500
 

@@ -15,6 +15,13 @@ Admin Orders
         </span>
     </h2>
 
+    <div class="d-flex flex-wrap gap-2 mb-4">
+        <a href="{{ url_for('admin.admin_orders') }}" class="btn btn-sm {{ 'btn-primary' if not status_filter else 'btn-outline-secondary' }}">All</a>
+        {% for st in ['Pending', 'Confirmed', 'Delivered', 'Cancelled'] %}
+        <a href="{{ url_for('admin.admin_orders', status=st) }}" class="btn btn-sm {{ 'btn-primary' if status_filter == st else 'btn-outline-secondary' }}">{{ st }}</a>
+        {% endfor %}
+    </div>
+
     {% if orders %}
 
     <div class="orders-grid">
@@ -61,9 +68,15 @@ Admin Orders
 
                 <div class="customer-order-body">
 
-                    <p class="order-text">
-                        Manage your customer's order
+                    {% set cust = customers.get(order.customer_id) if customers else none %}
+                    <p class="order-text mb-1">
+                        <strong>{{ cust.shop_name or cust.name if cust else 'Deleted Customer' }}</strong>{% if cust %} — {{ cust.name }}{% endif %}
                     </p>
+                    {% if cust and cust.city %}
+                    <p class="order-text text-muted small mb-2">
+                        {{ cust.city }}
+                    </p>
+                    {% endif %}
 
                 </div>
 
@@ -248,7 +261,7 @@ Admin Orders
 
             <li class="page-item {% if not pagination.has_prev %}disabled{% endif %}">
                 <a class="page-link"
-                    href="{{ url_for('admin.admin_orders', page=pagination.prev_num) if pagination.has_prev else '#' }}">
+                    href="{{ url_for('admin.admin_orders', page=pagination.prev_num, status=status_filter or None) if pagination.has_prev else '#' }}">
                     Previous
                 </a>
             </li>
@@ -256,7 +269,7 @@ Admin Orders
             {% for page_num in pagination.iter_pages(left_edge=1, right_edge=1, left_current=1, right_current=2) %}
             {% if page_num %}
             <li class="page-item {% if page_num == pagination.page %}active{% endif %}">
-                <a class="page-link" href="{{ url_for('admin.admin_orders', page=page_num) }}">
+                <a class="page-link" href="{{ url_for('admin.admin_orders', page=page_num, status=status_filter or None) }}">
                     {{ page_num }}
                 </a>
             </li>
@@ -269,7 +282,7 @@ Admin Orders
 
             <li class="page-item {% if not pagination.has_next %}disabled{% endif %}">
                 <a class="page-link"
-                    href="{{ url_for('admin.admin_orders', page=pagination.next_num) if pagination.has_next else '#' }}">
+                    href="{{ url_for('admin.admin_orders', page=pagination.next_num, status=status_filter or None) if pagination.has_next else '#' }}">
                     Next
                 </a>
             </li>
