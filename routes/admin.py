@@ -34,29 +34,43 @@ def admin_orders():
 def add_product():
     if request.method == 'POST':
         name = request.form.get('name', '').strip()
+        raw_mrp = request.form.get('mrp', '')
+        raw_price = request.form.get('price', '')
+        raw_stock = request.form.get('stock', '')
+        form_data = {
+            'name': name,
+            'mrp': raw_mrp,
+            'price': raw_price,
+            'stock': raw_stock,
+        }
+
         if not name:
             flash('Product name is required.')
-            return redirect('/add_product')
+            return render_template('add_product.html', form_data=form_data)
 
         image = request.files.get('image')
         if not image or image.filename == '':
             flash('Please select an image.')
-            return redirect('/add_product')
+            return render_template('add_product.html', form_data=form_data)
 
         if not allowed_file(image.filename):
             flash('Invalid file type. Allowed: png, jpg, jpeg, gif, webp.')
-            return redirect('/add_product')
+            return render_template('add_product.html', form_data=form_data)
 
-        mrp = safe_positive_float(request.form.get('mrp', ''), 'mrp')
-        price = safe_positive_float(request.form.get('price', ''), 'price')
-        stock = safe_positive_int(request.form.get('stock', ''), 'stock')
+        mrp = safe_positive_float(raw_mrp, 'mrp')
+        price = safe_positive_float(raw_price, 'price')
+        stock = safe_positive_int(raw_stock, 'stock')
 
-        result = cloudinary.uploader.upload(
-            image,
-            folder="veloxa_products"
-        )
-
-        image_url = result["secure_url"]
+        try:
+            result = cloudinary.uploader.upload(
+                image,
+                folder="veloxa_products"
+            )
+            image_url = result["secure_url"]
+        except Exception as e:
+            logger.exception("Cloudinary upload failed in add_product: %s", e)
+            flash('Image upload failed. Please try again.')
+            return render_template('add_product.html', form_data=form_data)
 
         product = Product(
             name=name,
@@ -73,7 +87,7 @@ def add_product():
         flash("Product added successfully.", "success")
         return redirect('/products')
 
-    return render_template('add_product.html')
+    return render_template('add_product.html', form_data={})
 
 
 @admin_bp.route('/edit_product/<int:product_id>', methods=['GET', 'POST'])
@@ -83,33 +97,51 @@ def edit_product(product_id):
 
     if request.method == 'POST':
         name = request.form.get('name', '').strip()
+        raw_mrp = request.form.get('mrp', '')
+        raw_price = request.form.get('price', '')
+        raw_stock = request.form.get('stock', '')
+        form_data = {
+            'name': name,
+            'mrp': raw_mrp,
+            'price': raw_price,
+            'stock': raw_stock,
+        }
+
         if not name:
             flash('Product name is required.')
-            return redirect(f'/edit_product/{product_id}')
+            return render_template('add_product.html', product=product, form_data=form_data)
 
-        product.name = name
-        product.mrp = safe_positive_float(request.form.get('mrp', ''), 'mrp')
-        product.price = safe_positive_float(request.form.get('price', ''), 'price')
-        product.stock = safe_positive_int(request.form.get('stock', ''), 'stock')
+        mrp = safe_positive_float(raw_mrp, 'mrp')
+        price = safe_positive_float(raw_price, 'price')
+        stock = safe_positive_int(raw_stock, 'stock')
 
         image = request.files.get('image')
         if image and image.filename != '':
             if not allowed_file(image.filename):
                 flash('Invalid file type. Allowed: png, jpg, jpeg, gif, webp.')
-                return redirect(f'/edit_product/{product_id}')
+                return render_template('add_product.html', product=product, form_data=form_data)
 
-            result = cloudinary.uploader.upload(
-                image,
-                folder="veloxa_products"
-            )
+            try:
+                result = cloudinary.uploader.upload(
+                    image,
+                    folder="veloxa_products"
+                )
+                product.image = result["secure_url"]
+            except Exception as e:
+                logger.exception("Cloudinary upload failed in edit_product: %s", e)
+                flash('Image upload failed. Please try again.')
+                return render_template('add_product.html', product=product, form_data=form_data)
 
-            product.image = result["secure_url"]           
+        product.name = name
+        product.mrp = mrp
+        product.price = price
+        product.stock = stock
 
         db.session.commit()
         logger.info("Admin updated product id=%s", product_id)
         return redirect('/products')
 
-    return render_template('add_product.html', product=product)
+    return render_template('add_product.html', product=product, form_data={})
 
 
 @admin_bp.route('/delete_product/<int:product_id>', methods=['POST'])
@@ -152,9 +184,9 @@ def confirm_order(order_id):
             product.stock -= item.quantity
 
         order.status = 'Confirmed'
+        db.session.commit()
+        logger.info("Admin confirmed order %s", order_id)
 
-    db.session.commit()
-    logger.info("Admin confirmed order %s", order_id)
     return redirect('/admin_orders')
 
 
@@ -178,9 +210,9 @@ def deliver_order(order_id):
 
     if order.status == 'Confirmed':
         order.status = 'Delivered'
+        db.session.commit()
+        logger.info("Admin marked order %s as delivered", order_id)
 
-    db.session.commit()
-    logger.info("Admin marked order %s as delivered", order_id)
     return redirect('/admin_orders')
 
 

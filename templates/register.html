@@ -92,7 +92,8 @@
                                         Customer Name
                                     </label>
 
-                                    <input type="text" name="name" class="form-control" required>
+                                    <input type="text" name="name" class="form-control"
+                                        value="{{ form_data.get('name', '') if form_data else '' }}" required>
 
                                 </div>
 
@@ -102,7 +103,8 @@
                                         Shop Name
                                     </label>
 
-                                    <input type="text" name="shop_name" class="form-control" required>
+                                    <input type="text" name="shop_name" class="form-control"
+                                        value="{{ form_data.get('shop_name', '') if form_data else '' }}" required>
 
                                 </div>
 
@@ -116,7 +118,8 @@
                                         Mobile Number
                                     </label>
 
-                                    <input type="text" name="mobile" class="form-control" required>
+                                    <input type="text" name="mobile" class="form-control"
+                                        value="{{ form_data.get('mobile', '') if form_data else '' }}" required>
 
                                 </div>
 
@@ -126,7 +129,8 @@
                                         City
                                     </label>
 
-                                    <input type="text" name="city" class="form-control" required>
+                                    <input type="text" name="city" class="form-control"
+                                        value="{{ form_data.get('city', '') if form_data else '' }}" required>
 
                                 </div>
 
@@ -138,7 +142,7 @@
                                     Address
                                 </label>
 
-                                <textarea name="address" rows="3" class="form-control" required></textarea>
+                                <textarea name="address" rows="3" class="form-control" required>{{ form_data.get('address', '') if form_data else '' }}</textarea>
 
                             </div>
 
@@ -148,7 +152,8 @@
                                     Email Address
                                 </label>
 
-                                <input type="email" name="email" class="form-control" required>
+                                <input type="email" name="email" class="form-control"
+                                    value="{{ form_data.get('email', '') if form_data else '' }}" required>
 
                             </div>
 

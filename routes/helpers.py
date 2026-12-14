@@ -1,4 +1,5 @@
 import os
+import math
 import logging
 from functools import wraps
 from flask import session, redirect, abort
@@ -20,10 +21,10 @@ def allowed_file(filename: str) -> bool:
 
 
 def safe_positive_float(value: str, field: str) -> float:
-    """Parse a string to a positive float; abort(400) on failure."""
+    """Parse a string to a finite non-negative float; abort(400) on failure."""
     try:
         v = float(value)
-        if v < 0:
+        if not math.isfinite(v) or v < 0:
             raise ValueError
         return v
     except (ValueError, TypeError):

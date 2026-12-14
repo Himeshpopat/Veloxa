@@ -1,9 +1,13 @@
-from flask import Blueprint, render_template, request, session, redirect, flash
+from flask import Blueprint, render_template, request, session, redirect, flash, current_app
 from werkzeug.security import generate_password_hash, check_password_hash
 from email_validator import validate_email, EmailNotValidError
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
-import random
+import hashlib
+import hmac
+import secrets
 import re
 
 from utils.brevo_email import send_email
@@ -13,22 +17,38 @@ from routes.extensions import limiter
 from routes.helpers import logger
 
 IST = ZoneInfo("Asia/Kolkata")
+MAX_OTP_ATTEMPTS = 5
 
 auth_bp = Blueprint('auth', __name__)
+
+
+def _hash_otp(otp: str) -> str:
+    """Compute an HMAC-SHA256 digest of the OTP using the app secret key."""
+    secret = current_app.secret_key
+    key = secret.encode('utf-8') if isinstance(secret, str) else secret
+    return hmac.new(key, otp.encode('utf-8'), hashlib.sha256).hexdigest()
+
+
+def _clear_otp_session() -> None:
+    session.pop('otp', None)
+    session.pop('otp_hash', None)
+    session.pop('otp_time', None)
+    session.pop('otp_attempts', None)
+    session.pop('registration_data', None)
 
 
 @auth_bp.route('/login', methods=['GET', 'POST'])
 @limiter.limit("10 per minute")
 def login():
     if request.method == 'POST':
-        email = request.form.get('email', '').strip()
+        email = request.form.get('email', '').strip().lower()
         password = request.form.get('password', '')
 
         if not email or not password:
             flash('Email and password are required.')
-            return redirect('/login')
+            return render_template('login.html', email=email)
 
-        customer = Customer.query.filter_by(email=email).first()
+        customer = Customer.query.filter(func.lower(Customer.email) == email).first()
 
         if customer and check_password_hash(customer.password, password):
             # Regenerate session to prevent fixation
@@ -40,9 +60,9 @@ def login():
 
         logger.warning("Failed login attempt for email: [redacted]")
         flash('Invalid Email or Password')
-        return redirect('/login')
+        return render_template('login.html', email=email)
 
-    return render_template('login.html')
+    return render_template('login.html', email='')
 
 
 @auth_bp.route('/register', methods=['GET', 'POST'])
@@ -54,50 +74,46 @@ def register():
         mobile = request.form.get('mobile', '').strip()
         city = request.form.get('city', '').strip()
         address = request.form.get('address', '').strip()
-        email = request.form.get('email', '').strip()
+        raw_email = request.form.get('email', '').strip()
         password = request.form.get('password', '')
 
-        # Required field validation
-        if not all([name, shop_name, mobile, city, address, email, password]):
-            flash('All fields are required.')
-            return redirect('/register')
-
-        try:
-            email = validate_email(
-                email,
-                check_deliverability=False
-            ).email
-        except EmailNotValidError:
-            flash('Invalid email format.')
-            return redirect('/register')
-
-        if len(password) < 8:
-            flash('Password must be at least 8 characters.')
-            return redirect('/register')
-
-        if not re.match(r'^\d{7,15}$', mobile):
-            flash('Invalid mobile number.')
-            return redirect('/register')
-
-        existing_customer = Customer.query.filter_by(email=email).first()
-        if existing_customer:
-            flash('Email already registered')
-            return redirect('/register')
-
-        otp = str(random.randint(100000, 999999))
-
-        session['otp'] = otp
-        session['otp_time'] = datetime.now(IST).isoformat()
-
-        session['registration_data'] = {
+        form_data = {
             'name': name,
             'shop_name': shop_name,
             'mobile': mobile,
             'city': city,
             'address': address,
-            'email': email,
-            'password': generate_password_hash(password)
+            'email': raw_email,
         }
+
+        # Required field validation
+        if not all([name, shop_name, mobile, city, address, raw_email, password]):
+            flash('All fields are required.')
+            return render_template('register.html', show_otp=False, form_data=form_data)
+
+        try:
+            email = validate_email(
+                raw_email,
+                check_deliverability=False
+            ).normalized.lower()
+        except EmailNotValidError:
+            flash('Invalid email format.')
+            return render_template('register.html', show_otp=False, form_data=form_data)
+
+        if len(password) < 8:
+            flash('Password must be at least 8 characters.')
+            return render_template('register.html', show_otp=False, form_data=form_data)
+
+        if not re.match(r'^\d{7,15}$', mobile):
+            flash('Invalid mobile number.')
+            return render_template('register.html', show_otp=False, form_data=form_data)
+
+        existing_customer = Customer.query.filter(func.lower(Customer.email) == email).first()
+        if existing_customer:
+            flash('Email already registered')
+            return render_template('register.html', show_otp=False, form_data=form_data)
+
+        otp = str(secrets.randbelow(900000) + 100000)
 
         try:
             send_email(
@@ -116,37 +132,57 @@ def register():
 
         except Exception as e:
             logger.exception("Failed to send registration OTP email: %s", e)
+            _clear_otp_session()
             flash("Unable to send OTP at the moment. Please try again later.")
-            return redirect('/register')
+            return render_template('register.html', show_otp=False, form_data=form_data)
 
-        return render_template('register.html', show_otp=True)
+        session['otp_hash'] = _hash_otp(otp)
+        session['otp_time'] = datetime.now(IST).isoformat()
+        session['otp_attempts'] = 0
+        session['registration_data'] = {
+            'name': name,
+            'shop_name': shop_name,
+            'mobile': mobile,
+            'city': city,
+            'address': address,
+            'email': email,
+            'password': generate_password_hash(password)
+        }
 
-    return render_template('register.html', show_otp=False)
+        return render_template('register.html', show_otp=True, form_data={})
+
+    return render_template('register.html', show_otp=False, form_data={})
 
 
 @auth_bp.route('/verify_otp', methods=['POST'])
 @limiter.limit("10 per minute")
 def verify_otp():
-    if 'otp_time' not in session or 'otp' not in session or 'registration_data' not in session:
+    if 'otp_time' not in session or 'otp_hash' not in session or 'registration_data' not in session:
         return redirect('/register')
 
     entered_otp = request.form.get('otp', '').strip()
 
     if not re.match(r'^\d{6}$', entered_otp):
         flash('Invalid OTP format.')
-        return render_template('register.html', show_otp=True)
+        return render_template('register.html', show_otp=True, form_data={})
 
     otp_time = datetime.fromisoformat(session['otp_time'])
 
     if datetime.now(IST) - otp_time > timedelta(minutes=5):
-        session.pop('otp', None)
-        session.pop('otp_time', None)
-        session.pop('registration_data', None)
+        _clear_otp_session()
         flash('OTP Expired. Please register again.')
         return redirect('/register')
 
-    if entered_otp == session.get('otp'):
+    if hmac.compare_digest(_hash_otp(entered_otp), session.get('otp_hash', '')):
         data = session['registration_data']
+
+        existing_customer = Customer.query.filter(
+            func.lower(Customer.email) == data['email'].lower()
+        ).first()
+        if existing_customer:
+            _clear_otp_session()
+            flash('Email already registered')
+            return redirect('/login')
 
         customer = Customer(
             name=data['name'],
@@ -158,19 +194,30 @@ def verify_otp():
             password=data['password']
         )
 
-        db.session.add(customer)
-        db.session.commit()
+        try:
+            db.session.add(customer)
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            _clear_otp_session()
+            flash('Email already registered')
+            return redirect('/login')
 
-        session.pop('otp', None)
-        session.pop('otp_time', None)
-        session.pop('registration_data', None)
+        _clear_otp_session()
 
         logger.info("New customer registered successfully.")
         flash('Registration Successful')
         return redirect('/login')
 
+    attempts = session.get('otp_attempts', 0) + 1
+    if attempts >= MAX_OTP_ATTEMPTS:
+        _clear_otp_session()
+        flash('Too many invalid OTP attempts. Please register again.')
+        return redirect('/register')
+
+    session['otp_attempts'] = attempts
     flash('Invalid OTP')
-    return render_template('register.html', show_otp=True)
+    return render_template('register.html', show_otp=True, form_data={})
 
 
 @auth_bp.route('/resend_otp', methods=['POST'])
@@ -179,10 +226,7 @@ def resend_otp():
     if 'registration_data' not in session:
         return redirect('/register')
 
-    otp = str(random.randint(100000, 999999))
-    session['otp'] = otp
-    session['otp_time'] = datetime.now(IST).isoformat()
-
+    otp = str(secrets.randbelow(900000) + 100000)
     email = session['registration_data']['email']
 
     try:
@@ -203,10 +247,14 @@ def resend_otp():
     except Exception as e:
         logger.exception("Failed to resend OTP email: %s", e)
         flash("Unable to resend OTP. Please try again later.")
-        return redirect('/register')
+        return render_template("register.html", show_otp=True, form_data={})
+
+    session['otp_hash'] = _hash_otp(otp)
+    session['otp_time'] = datetime.now(IST).isoformat()
+    session['otp_attempts'] = 0
 
     flash("New OTP sent successfully.")
-    return render_template("register.html", show_otp=True)
+    return render_template("register.html", show_otp=True, form_data={})
 
 
 @auth_bp.route('/logout', methods=['POST'])
@@ -224,7 +272,7 @@ def admin_login():
 
         if not username or not password:
             flash('Username and password are required.')
-            return render_template('admin_login.html')
+            return render_template('admin_login.html', username=username)
 
         admin = Admin.query.filter_by(username=username).first()
 
@@ -237,8 +285,9 @@ def admin_login():
 
         logger.warning("Failed admin login attempt for username: [redacted]")
         flash('Invalid Username or Password')
+        return render_template('admin_login.html', username=username)
 
-    return render_template('admin_login.html')
+    return render_template('admin_login.html', username='')
 
 
 @auth_bp.route('/admin_logout', methods=['POST'])

@@ -31,8 +31,9 @@ My Profile
                                     👤 Customer Name
                                 </label>
 
-                                <input type="text" name="name" value="{{ customer.name }}" class="form-control"
-                                    required>
+                                <input type="text" name="name"
+                                    value="{{ form_data.get('name', customer.name) if form_data else customer.name }}"
+                                    class="form-control" required>
 
                             </div>
 
@@ -42,7 +43,8 @@ My Profile
                                     🏪 Shop Name
                                 </label>
 
-                                <input type="text" name="shop_name" value="{{ customer.shop_name }}"
+                                <input type="text" name="shop_name"
+                                    value="{{ form_data.get('shop_name', customer.shop_name) if form_data else customer.shop_name }}"
                                     class="form-control" required>
 
                             </div>
@@ -57,8 +59,9 @@ My Profile
                                     📞 Mobile Number
                                 </label>
 
-                                <input type="text" name="mobile" value="{{ customer.mobile }}" class="form-control"
-                                    required>
+                                <input type="text" name="mobile"
+                                    value="{{ form_data.get('mobile', customer.mobile) if form_data else customer.mobile }}"
+                                    class="form-control" required>
 
                             </div>
 
@@ -68,8 +71,9 @@ My Profile
                                     📍 City
                                 </label>
 
-                                <input type="text" name="city" value="{{ customer.city }}" class="form-control"
-                                    required>
+                                <input type="text" name="city"
+                                    value="{{ form_data.get('city', customer.city) if form_data else customer.city }}"
+                                    class="form-control" required>
 
                             </div>
 
@@ -82,7 +86,7 @@ My Profile
                             </label>
 
                             <textarea name="address" rows="3" class="form-control"
-                                required>{{ customer.address }}</textarea>
+                                required>{{ form_data.get('address', customer.address) if form_data else customer.address }}</textarea>
 
                         </div>
 

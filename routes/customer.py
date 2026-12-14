@@ -84,13 +84,19 @@ def add_to_cart(product_id):
     if cart_item:
         if cart_item.quantity < product.stock:
             cart_item.quantity += 1
+            db.session.commit()
+            flash('Product added to cart.')
+        else:
+            flash(f'Only {product.stock} units available in stock.')
     else:
         if product.stock > 0:
             cart_item = Cart(customer_id=customer_id, product_id=product_id, quantity=1)
             db.session.add(cart_item)
+            db.session.commit()
+            flash('Product added to cart.')
+        else:
+            flash('Product is out of stock.')
 
-    db.session.commit()
-    flash('Product added to cart.')
     return redirect('/products')
 
 
@@ -104,13 +110,19 @@ def cart():
 
     total = 0
     cart_data = []
+    removed_orphan = False
 
     for item in cart_items:
         product = products.get(item.product_id)
         if not product:
+            db.session.delete(item)
+            removed_orphan = True
             continue
         total += product.price * item.quantity
         cart_data.append({'product': product, 'quantity': item.quantity})
+
+    if removed_orphan:
+        db.session.commit()
 
     return render_template('cart.html', cart_data=cart_data, total=total)
 
@@ -134,6 +146,10 @@ def remove_from_cart(product_id):
 def increase_quantity(product_id):
     customer_id = session['customer_id']
     product = Product.query.get_or_404(product_id)
+    if not product.is_active:
+        flash('Product is not available.')
+        return redirect('/cart')
+
     cart_item = Cart.query.filter_by(customer_id=customer_id, product_id=product_id).first()
 
     if cart_item and product.stock > cart_item.quantity:
@@ -175,13 +191,21 @@ def profile():
         city = request.form.get('city', '').strip()
         address = request.form.get('address', '').strip()
 
+        form_data = {
+            'name': name,
+            'shop_name': shop_name,
+            'mobile': mobile,
+            'city': city,
+            'address': address,
+        }
+
         if not all([name, shop_name, mobile, city, address]):
             flash('All fields are required.')
-            return redirect('/profile')
+            return render_template('profile.html', customer=customer, form_data=form_data)
 
         if not re.match(r'^\d{7,15}$', mobile):
             flash('Invalid mobile number.')
-            return redirect('/profile')
+            return render_template('profile.html', customer=customer, form_data=form_data)
 
         customer.name = name
         customer.shop_name = shop_name
@@ -202,6 +226,9 @@ def download_invoice(order_id):
     order = Order.query.get_or_404(order_id)
 
     if order.customer_id != session["customer_id"]:
+        abort(403)
+
+    if order.status not in ('Confirmed', 'Delivered'):
         abort(403)
 
     pdf = generate_invoice(order)

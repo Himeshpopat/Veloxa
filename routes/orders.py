@@ -30,6 +30,15 @@ def place_order():
 
     order = Order(customer_id=customer_id, status='Pending')
     db.session.add(order)
+    db.session.flush()
+
+    for item in cart_items:
+        order_item = OrderItem(order_id=order.id, product_id=item.product_id, quantity=item.quantity)
+        db.session.add(order_item)
+
+    for item in cart_items:
+        db.session.delete(item)
+
     db.session.commit()
 
     customer = Customer.query.get(customer_id)
@@ -53,16 +62,6 @@ def place_order():
     except Exception as e:
         logger.exception("Failed to send order notification email: %s", e)
 
-    for item in cart_items:
-        order_item = OrderItem(order_id=order.id, product_id=item.product_id, quantity=item.quantity)
-        db.session.add(order_item)
-
-    db.session.commit()
-
-    for item in cart_items:
-        db.session.delete(item)
-
-    db.session.commit()
     logger.info("Customer %s placed order %s", customer_id, order.id)
     return redirect('/my_orders')
 
@@ -119,7 +118,10 @@ def customer_cancel_order(order_id):
     order = Order.query.get_or_404(order_id)
 
     # Ownership + status check
-    if order.customer_id == customer_id and order.status == 'Pending':
+    if order.customer_id != customer_id:
+        abort(403)
+
+    if order.status == 'Pending':
         order.status = 'Cancelled'
         db.session.commit()
         logger.info("Customer %s cancelled order %s", customer_id, order_id)
@@ -186,6 +188,10 @@ def increase_order_quantity(item_id):
     if order.status != 'Pending':
         abort(403)
 
+    if not product.is_active:
+        flash('Product is not available.')
+        return redirect(f'/edit_order/{item.order_id}')
+
     if product.stock > item.quantity:
         item.quantity += 1
     else:
@@ -207,6 +213,10 @@ def decrease_order_quantity(item_id):
 
     if order.status != 'Pending':
         abort(403)
+
+    if not product.is_active:
+        flash('Product is not available.')
+        return redirect(f'/edit_order/{item.order_id}')
 
     if item.quantity > 1:
         item.quantity -= 1
@@ -236,6 +246,10 @@ def remove_order_item(item_id):
     if order.status != 'Pending':
         abort(403)
 
+    if not product.is_active:
+        flash('Product is not available.')
+        return redirect(f'/edit_order/{item.order_id}')
+
     remaining_items = OrderItem.query.filter_by(order_id=order.id).count()
     if remaining_items <= 1:
         flash('Order must contain at least one item.', 'warning')
@@ -257,6 +271,10 @@ def add_to_order(order_id, product_id):
 
     if order.status != 'Pending':
         abort(403)
+
+    if not product.is_active:
+        flash('Product is not available.')
+        return redirect(f'/edit_order/{item.order_id}')
 
     product = Product.query.get_or_404(product_id)
 

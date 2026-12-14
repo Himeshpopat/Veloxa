@@ -1,6 +1,7 @@
 from flask import Flask, render_template, request, redirect, flash
 from flask_wtf.csrf import CSRFError
 from datetime import timedelta
+from urllib.parse import urlparse
 from dotenv import load_dotenv
 import os
 import logging
@@ -29,6 +30,7 @@ app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 app.config['SESSION_COOKIE_SECURE'] = os.getenv("SESSION_COOKIE_SECURE", "false").lower() == "true"
 app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(hours=2)
+app.config['MAX_CONTENT_LENGTH'] = 10 * 1024 * 1024
 
 # Mail
 app.config['MAIL_USERNAME'] = os.getenv("MAIL_USERNAME")
@@ -65,7 +67,12 @@ app.register_blueprint(admin_bp)
 @app.errorhandler(CSRFError)
 def handle_csrf_error(e):
     flash("Session expired or invalid request. Please try again.")
-    return redirect(request.referrer or "/"), 400
+    target = "/"
+    if request.referrer:
+        parsed = urlparse(request.referrer)
+        if parsed.scheme in ("http", "https") and parsed.netloc == request.host:
+            target = request.referrer
+    return redirect(target)
 
 
 @app.after_request
